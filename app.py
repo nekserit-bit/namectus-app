@@ -232,7 +232,7 @@ def send_verification_code(email, code):
     """Отправляет код подтверждения на почту через Resend."""
     try:
         resend.Emails.send({
-            "from": "NAMECTUS <onboarding@resend.dev>",
+            "from": "NAMECTUS <no-reply@namectus.com>",
             "to": email,
             "subject": f"Код подтверждения: {code}",
             "html": f"""
