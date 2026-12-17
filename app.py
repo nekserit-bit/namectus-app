@@ -8,9 +8,16 @@ import secrets
 import hashlib
 import resend
 
-resend.api_key = st.secrets.get("RESEND_API_KEY", "")
+def get_secret(key, default=""):
+    v = os.environ.get(key)
+    if v:
+        return v
+    try:
+        return st.secrets[key]
+    except Exception:
+        return default
 
-
+resend.api_key = get_secret("RESEND_API_KEY", "")
 
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(8)
