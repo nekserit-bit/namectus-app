@@ -290,6 +290,11 @@ def mark_invoice_awaiting(inv):
 def apply_invoice_payment(inv):
     if inv.get("status") == "paid":
         return
+    if is_tester():
+        inv["status"] = "paid"
+        db_log(st.session_state.user_email, "Тестовая оплата (демо)", inv["num"])
+        db_sync_all()
+        return
     d = inv.get("action_data", {})
     units = int(d.get("units_to_add", 1))
     days = int(d.get("period_days", 30))
@@ -536,6 +541,8 @@ def render_subscription_calculator(key_prefix="calc"):
     rates, rdate, rnote = get_official_rates()
     st.markdown("#### 🧮 Калькулятор подписки")
     st.caption("Единица подписки - один рекламный кабинет одного проекта в одной рекламной системе.")
+    if is_tester():
+        st.caption("🧑‍🔬 Демонстрационный расчёт: тестировщику оплата не требуется, доступ без срока.")
     meta = last_paid_meta() if active_paid_period() else None
     mid_term = bool(meta) and active_before > 0
     remaining = total_days = None
@@ -856,7 +863,7 @@ with st.sidebar:
         k = st.session_state.user_tariff
         label = {"trial": "Бета-период", "tester": "Тестировщик (без срока)", "paid": f"Активно единиц: {st.session_state.paid_units}"}.get(k, "Нет подписки")
         st.caption("Текущий статус: " + label)
-        if k != "tester" and st.button("🧮 Открыть калькулятор подписки", use_container_width=True, key="sb_open_calc"):
+        if st.button("🧮 Открыть калькулятор подписки", use_container_width=True, key="sb_open_calc"):
             st.session_state.show_calc_dialog = True
     with st.expander(f"📂 Проекты - {len(st.session_state.projects)}"):
         if st.session_state.projects:
