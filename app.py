@@ -359,7 +359,10 @@ def generate_verification_code():
 
 def get_yandex_auth_url():
     state = quote(st.session_state.get("user_email") or "")
-    return f"{YANDEX_OAUTH_AUTH}?response_type=code&client_id={YANDEX_CLIENT_ID}&redirect_uri={YANDEX_REDIRECT_URI}&state={state}"
+    return f"{YANDEX_OAUTH_AUTH}?response_type=code&client_id={YANDEX_CLIENT_ID}&redirect_uri={YANDEX_REDIRECT_URI}&state={state}&force_confirm=true"
+
+def get_yandex_switch_url():
+    return "https://passport.yandex.ru/auth/add?retpath=" + quote(get_yandex_auth_url(), safe="")
 
 def get_yandex_accounts():
     tokens = dict(st.session_state.get("yandex_tokens") or {})
@@ -608,6 +611,8 @@ def render_subscription_calculator(key_prefix="calc"):
                     inv = create_invoice_from_order(confirmed, confirmed["idempotency_key"])
                     st.session_state[confirmed_key] = None
                     st.session_state.last_created_invoice = inv["num"]
+                    st.session_state.show_calc_dialog = False
+                    st.session_state.view_invoice = inv["num"]
                     st.rerun()
                 except ValueError as err:
                     st.error(str(err))
@@ -1051,6 +1056,27 @@ if st.session_state.get("scan_results") is not None:
                                 save_history(st.session_state.history)
                                 st.rerun()
 st.divider()
+if st.session_state.get("view_invoice"):
+    _inv = next((i for i in st.session_state.invoices if i["num"] == st.session_state.view_invoice), None)
+    if _inv:
+        with st.container(border=True):
+            st.markdown(f"### 🧾 Счёт {_inv['num']}")
+            st.caption(f"{_inv['date']} • {_inv['sum']} • статус: {_inv['status']}")
+            st.download_button("⬇ Скачать счёт (HTML)", data=_inv["html"], file_name=f"{_inv['num']}.html", mime="text/html", key="main_dl_inv")
+            c1, c2 = st.columns(2)
+            with c1:
+                if _inv["status"] == "pending" and st.button("Я оплатил", key="main_i_paid"):
+                    mark_invoice_awaiting(_inv)
+                    st.rerun()
+            with c2:
+                if is_admin() and _inv["status"] in ("pending", "awaiting") and st.button("Подтвердить оплату", key="main_admin_paid"):
+                    apply_invoice_payment(_inv)
+                    st.session_state.view_invoice = None
+                    st.rerun()
+            if st.button("Закрыть счёт", key="main_close_inv"):
+                st.session_state.view_invoice = None
+                st.rerun()
+        st.divider()
 
 st.markdown("#### Подключить рекламный кабинет")
 cy, cg, cm = st.columns(3)
@@ -1087,7 +1113,9 @@ def show_yandex_dialog():
         st.session_state.ya_accounts = None
         st.rerun()
     st.caption("Шаг 1. Выберите рекламные кабинеты (1 кабинет в проекте = 1 единица подписки). Агентский логин открывает список клиентских кабинетов; каждый подключённый кабинет = одна единица.")
-    st.markdown(f'<a href="{get_yandex_auth_url()}" style="color:#1a73e8;font-weight:bold;">➕ Войти в другую учётную запись Яндекс</a>', unsafe_allow_html=True)
+    st.markdown(f'<a href="{get_yandex_auth_url()}" style="color:#1a73e8;font-weight:bold;">🔑 Подключить текущую учётную запись Яндекс</a>', unsafe_allow_html=True)
+    st.markdown(f'<a href="{get_yandex_switch_url()}" style="color:#1a73e8;font-weight:bold;">➕ Войти под другим логином Яндекса</a>', unsafe_allow_html=True)
+    st.caption("Первая ссылка подключает аккаунт, в который ты уже вошла в Яндексе. Вторая открывает вход Яндекса: войди под другим логином, и после возврата здесь появятся кабинеты нового логина.")
     if not st.session_state.get("ya_accounts"):
         with st.spinner("Получаем список кабинетов из Яндекса..."):
             st.session_state.ya_accounts = get_yandex_accounts()
