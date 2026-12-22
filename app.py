@@ -876,6 +876,7 @@ with st.sidebar:
         st.caption("Текущий статус: " + label)
         if st.button("🧮 Открыть калькулятор подписки", use_container_width=True, key="sb_open_calc"):
             st.session_state.show_calc_dialog = True
+            st.session_state.show_yandex_dialog = False
     with st.expander(f"📂 Проекты - {len(st.session_state.projects)}"):
         if st.session_state.projects:
             for p in sorted(st.session_state.projects, key=lambda x: x["name"]):
@@ -938,7 +939,7 @@ def show_calculator_dialog():
         st.session_state.show_calc_dialog = False
         st.rerun()
 
-if st.session_state.get("show_calc_dialog"):
+if st.session_state.get("show_calc_dialog") and not st.session_state.get("show_yandex_dialog"):
     show_calculator_dialog()
 
 st.markdown("<style>h3,h4{margin-top:0.3rem!important;margin-bottom:0.3rem!important;}hr{margin:0.5rem 0!important;}div[data-testid='stButton'] button[kind='primary']{background-color:#2e7d32!important;color:#fff!important;}</style>", unsafe_allow_html=True)
@@ -1060,15 +1061,18 @@ with cy:
             st.error("💳 У вас пока нет активных единиц подписки. Откройте калькулятор в боковой панели.")
         elif current_units >= total_units_limit:
             st.session_state.show_calc_dialog = True
+            st.session_state.show_yandex_dialog = False
         elif not st.session_state.get("yandex_token") and not st.session_state.get("yandex_tokens"):
             st.session_state.ask_yandex_login = True
         else:
             st.session_state.show_yandex_dialog = True
+            st.session_state.show_calc_dialog = False
     if st.session_state.get("ask_yandex_login"):
         st.markdown(f'<a href="{get_yandex_auth_url()}" style="color:#90caf9;font-weight:bold;">🔐 Войти в Яндекс.Директ и разрешить чтение</a>', unsafe_allow_html=True)
     if st.session_state.get("oauth_ok"):
         st.session_state.oauth_ok = False
         st.session_state.show_yandex_dialog = True
+        st.session_state.show_calc_dialog = False
 with cg:
     st.markdown("**🔵 Google Ads**")
     st.button("Скоро", use_container_width=True, disabled=True, key="btn_soon_g")
@@ -1082,7 +1086,8 @@ def show_yandex_dialog():
         st.session_state.show_yandex_dialog = False
         st.session_state.ya_accounts = None
         st.rerun()
-    st.caption("Шаг 1. Выберите рекламные кабинеты (1 кабинет в проекте = 1 единица подписки).")
+    st.caption("Шаг 1. Выберите рекламные кабинеты (1 кабинет в проекте = 1 единица подписки). Агентский логин открывает список клиентских кабинетов; каждый подключённый кабинет = одна единица.")
+    st.markdown(f'<a href="{get_yandex_auth_url()}" style="color:#1a73e8;font-weight:bold;">➕ Войти в другую учётную запись Яндекс</a>', unsafe_allow_html=True)
     if not st.session_state.get("ya_accounts"):
         with st.spinner("Получаем список кабинетов из Яндекса..."):
             st.session_state.ya_accounts = get_yandex_accounts()
@@ -1090,8 +1095,12 @@ def show_yandex_dialog():
     if not accounts:
         st.warning(f"Яндекс не вернул список кабинетов. {st.session_state.get('ya_error', '') or 'Проверьте права приложения на oauth.yandex.ru.'}")
         return
-    options = {f"{a['login']} - {a['name']}": a for a in accounts}
-    picked = st.multiselect("Кабинеты", list(options.keys()))
+    already = {a.get("login") for a in st.session_state.connected_accounts if a.get("platform") == "yandex"}
+    options = {f"{a['login']} - {a['name']}": a for a in accounts if a.get("login") not in already}
+    if not options:
+        st.info("Все кабинеты этой учётной записи уже подключены. Войдите в другую учётную запись Яндекс ссылкой выше, чтобы добавить ещё единицы.")
+        return
+    picked = st.multiselect("Кабинеты", list(options.keys()), placeholder="Выберите кабинеты")
     st.caption("Шаг 2. Укажите проект для выбранных кабинетов:")
     if st.session_state.projects:
         mode = st.radio("Проект", ["Создать новый", "Выбрать существующий"], horizontal=True)
@@ -1121,7 +1130,7 @@ def show_yandex_dialog():
         db_sync_all()
         st.rerun()
 
-if st.session_state.get("show_yandex_dialog"):
+if st.session_state.get("show_yandex_dialog") and not st.session_state.get("show_calc_dialog"):
     show_yandex_dialog()
 st.divider()
 st.markdown(f"🔌 Активных единиц подписки: {current_units} из {total_units_limit} • 📂 Проектов: {len(st.session_state.projects)}")
