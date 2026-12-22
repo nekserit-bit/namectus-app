@@ -2,114 +2,170 @@ import streamlit as st
 import pandas as pd
 import json
 import os
-from datetime import datetime, timedelta
-import requests
 import secrets
 import hashlib
+import time
+import random
+from decimal import Decimal, ROUND_HALF_UP
+from datetime import datetime, timedelta
+from urllib.parse import quote
+import requests
 import resend
+from dotenv import load_dotenv
+import streamlit.components.v1 as components
+from supabase import create_client
+
+load_dotenv()
 
 def get_secret(key, default=""):
     v = os.environ.get(key)
     if v:
         return v
     try:
-        return st.secrets[key]
+        val = st.secrets.get(key)
+        if val is not None:
+            return val
     except Exception:
-        return default
+        pass
+    return default
 
 resend.api_key = get_secret("RESEND_API_KEY", "")
+SUPABASE_URL = get_secret("SUPABASE_URL", "")
+SUPABASE_KEY = get_secret("SUPABASE_KEY", "")
+YANDEX_CLIENT_ID = get_secret("YANDEX_CLIENT_ID", "")
+YANDEX_CLIENT_SECRET = get_secret("YANDEX_CLIENT_SECRET", "")
+YANDEX_REDIRECT_URI = get_secret("YANDEX_REDIRECT_URI", "https://namectus.onrender.com/")
+ADMIN_EMAILS = [x.strip().lower() for x in get_secret("ADMIN_EMAILS", "").split(",") if x.strip()]
+sb = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
-def hash_password(password: str) -> str:
+st.set_page_config(page_title="Namectus", layout="wide")
+
+BETA_LIMIT = 50
+BETA_DAYS = 30
+BETA_UNITS_LIMIT = 5
+BETA_SCANS_PER_DAY = 5
+HISTORY_FILE = "action_history.json"
+
+PERIOD_OPTIONS = {
+    30: {"label": "1 месяц (30 дней)", "discount": Decimal("0.00")},
+    90: {"label": "3 месяца (90 дней)", "discount": Decimal("0.02")},
+    180: {"label": "6 месяцев (180 дней)", "discount": Decimal("0.05")},
+    365: {"label": "12 месяцев (365 дней)", "discount": Decimal("0.07")},
+    730: {"label": "24 месяца (730 дней)", "discount": Decimal("0.10")},
+}
+RATES_DISPLAY = {"€": Decimal("1"), "$": Decimal("1.1"), "₽": Decimal("100"), "₸": Decimal("550")}
+YANDEX_OAUTH_TOKEN = "https://oauth.yandex.ru/token"
+YANDEX_OAUTH_AUTH = "https://oauth.yandex.ru/authorize"
+YANDEX_API = "https://api.direct.yandex.ru/json/v5/"
+
+def get_tier_info(active_units_after):
+    if active_units_after <= 1:
+        return "1 единица", Decimal("29.00")
+    if active_units_after <= 5:
+        return "2-5 единиц", Decimal("25.00")
+    if active_units_after <= 10:
+        return "6-10 единиц", Decimal("23.00")
+    if active_units_after <= 25:
+        return "11-25 единиц", Decimal("20.00")
+    if active_units_after <= 50:
+        return "26-50 единиц", Decimal("17.00")
+    return "51 и более единиц", Decimal("15.00")
+
+def calculate_subscription(units_to_add, period_days, active_units_before=0):
+    if not isinstance(units_to_add, int) or units_to_add <= 0:
+        raise ValueError("Количество единиц должно быть целым положительным числом.")
+    if period_days not in PERIOD_OPTIONS:
+        raise ValueError("Выбран некорректный период подписки.")
+    active_units_before = max(0, int(active_units_before))
+    active_units_after = active_units_before + units_to_add
+    tier_label, tier_price = get_tier_info(active_units_after)
+    discount_rate = PERIOD_OPTIONS[period_days]["discount"]
+    months_factor = Decimal(period_days) / Decimal(30)
+    subtotal = (Decimal(units_to_add) * tier_price * months_factor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    discount_amount = (subtotal * discount_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total = (subtotal - discount_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return {"active_units_before": active_units_before, "units_to_add": units_to_add, "active_units_after": active_units_after, "tier_label": tier_label, "tier_price_per_month": str(tier_price), "period_days": period_days, "period_label": PERIOD_OPTIONS[period_days]["label"], "discount_percent": int(discount_rate * 100), "discount_rate": str(discount_rate), "subtotal": str(subtotal), "discount_amount": str(discount_amount), "total": str(total), "currency": "€"}
+
+def format_money(amount_str, display_cur="€"):
+    amt = Decimal(amount_str)
+    base = f"{int(amt)} €" if amt == amt.to_integral_value() else f"{amt:.2f} €"
+    if display_cur == "€" or display_cur not in RATES_DISPLAY:
+        return base
+    local = (amt * RATES_DISPLAY[display_cur]).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return f"{base} (~{int(local):,} {display_cur})".replace(",", " ")
+
+def hash_password(password):
     salt = secrets.token_hex(8)
-    h = hashlib.sha256((salt + password).encode()).hexdigest()
-    return f"{salt}${h}"
+    return f"{salt}${hashlib.sha256((salt + password).encode()).hexdigest()}"
 
-
-def verify_password(password: str, stored: str) -> bool:
+def verify_password(password, stored):
     if not stored or "$" not in stored:
         return False
     salt, h = stored.split("$", 1)
     return hashlib.sha256((salt + password).encode()).hexdigest() == h
-from dotenv import load_dotenv
-import streamlit.components.v1 as components
-import math
 
-# =========================
-# ПАМЯТЬ: SUPABASE
-# =========================
-from supabase import create_client
-
-def _secret(key, default=""):
-    """Читает секрет из Streamlit-секретов или переменных среды. Не падает."""
-    try:
-        v = st.secrets.get(key)
-        if v is not None:
-            return v
-    except Exception:
-        pass
-    return os.getenv(key, default)
-
-SUPABASE_URL = _secret("SUPABASE_URL", "")
-SUPABASE_KEY = _secret("SUPABASE_KEY", "")
-sb = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
+def render_logo(width=55):
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(base_dir, "logo.png"), os.path.join(base_dir, "assets", "logo.png"), "logo.png"):
+        if os.path.exists(path):
+            st.image(path, width=width)
+            return
+    st.markdown("<div style='background:#1b5e20;color:#fff;font-weight:700;border-radius:8px;width:48px;height:48px;display:flex;align-items:center;justify-content:center;font-size:20px;'>N</div>", unsafe_allow_html=True)
 
 def _safe_parse(s):
-    if not s: return None
+    if not s:
+        return None
     try:
-        return datetime.fromisoformat(s.replace('Z', '+00:00'))
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
     except Exception:
         return None
 
+def db_log(email, action, details=""):
+    if not sb:
+        return
+    try:
+        sb.table("logs").insert({"email": email, "action": action, "details": details}).execute()
+    except Exception:
+        pass
+
 def db_load_all(email):
-    """Загружает всё хозяйство пользователя из базы."""
-    if not sb: return
+    if not sb:
+        return
     try:
         u = sb.table("users").select("*").eq("email", email).execute()
         if u.data:
             r = u.data[0]
             tariff = r.get("tariff")
             if tariff == "trial" and not r.get("trial_end"):
-                tariff = None  # триал не стартовал — показываем онбординг
+                tariff = None
             st.session_state.user_tariff = tariff
             st.session_state.sub_end = _safe_parse(r.get("sub_end"))
             st.session_state.trial_end = _safe_parse(r.get("trial_end"))
-            st.session_state.extra_accounts = r.get("extra_accounts") or 0
+            st.session_state.paid_units = int(r.get("extra_accounts") or 0)
             st.session_state.user_currency = r.get("currency") or "€"
         p = sb.table("projects").select("*").eq("email", email).execute()
         st.session_state.projects = [{"name": x["name"], "created": datetime.now()} for x in p.data]
         a = sb.table("accounts").select("*").eq("email", email).execute()
         st.session_state.connected_accounts = [{"platform": x["platform"], "name": x["name"], "project": x.get("project", ""), "login": x.get("login", ""), "date": datetime.now()} for x in a.data]
-        i = sb.table("invoices").select("*").eq("email", email).execute()
-        # Старая таблица (один токен) — для обратной совместимости
         tk = sb.table("tokens").select("*").eq("email", email).execute()
         if tk.data:
             st.session_state.yandex_token = tk.data[0].get("yandex_token") or None
-        # Новая таблица (много токенов по логинам)
         yt = sb.table("yandex_tokens").select("*").eq("email", email).execute()
         st.session_state.yandex_tokens = {}
         for row in yt.data:
-            login = row.get("yandex_login")
-            token = row.get("token")
-            if login and token:
-                st.session_state.yandex_tokens[login] = token
+            if row.get("yandex_login") and row.get("token"):
+                st.session_state.yandex_tokens[row["yandex_login"]] = row["token"]
+        i = sb.table("invoices").select("*").eq("email", email).execute()
         st.session_state.invoices = [{"num": x["num"], "date": x["date"], "sum": x["sum"], "status": x.get("status", "pending"), "action": x.get("action"), "action_data": x.get("action_data") or {}, "html": x["html"]} for x in i.data]
     except Exception as e:
         print(f"Ошибка загрузки из базы: {e}")
 
 def db_sync_all():
-    """Сохраняет всё хозяйство пользователя в базу."""
     if not sb or not st.session_state.get("auth_passed") or not st.session_state.get("user_email"):
         return
     try:
         email = st.session_state.user_email
-        sb.table("users").upsert({
-            "email": email,
-            "tariff": st.session_state.get("user_tariff") or "trial",
-            "sub_end": st.session_state.get("sub_end").isoformat() if st.session_state.get("sub_end") else None,
-            "trial_end": st.session_state.get("trial_end").isoformat() if st.session_state.get("trial_end") else None,
-            "extra_accounts": st.session_state.get("extra_accounts") or 0,
-            "currency": st.session_state.get("user_currency") or "€",
-        }).execute()
+        sb.table("users").upsert({"email": email, "tariff": st.session_state.get("user_tariff"), "sub_end": st.session_state.get("sub_end").isoformat() if st.session_state.get("sub_end") else None, "trial_end": st.session_state.get("trial_end").isoformat() if st.session_state.get("trial_end") else None, "extra_accounts": int(st.session_state.get("paid_units") or 0), "currency": st.session_state.get("user_currency") or "€"}).execute()
         sb.table("projects").delete().eq("email", email).execute()
         if st.session_state.projects:
             sb.table("projects").insert([{"email": email, "name": x["name"]} for x in st.session_state.projects]).execute()
@@ -122,149 +178,109 @@ def db_sync_all():
     except Exception as e:
         print(f"Ошибка сохранения в базу: {e}")
 
-def db_log(email, action, details=""):
-    """Пишет событие в журнал действий."""
-    if not sb: return
-    try:
-        sb.table("logs").insert({"email": email, "action": action, "details": details}).execute()
-    except Exception:
-        pass
+def create_invoice_from_order(order_snapshot, idempotency_key):
+    existing = next((inv for inv in st.session_state.invoices if inv.get("action_data", {}).get("idempotency_key") == idempotency_key), None)
+    if existing:
+        return existing
+    rechecked = calculate_subscription(int(order_snapshot["units_to_add"]), int(order_snapshot["period_days"]), int(order_snapshot["active_units_before"]))
+    if rechecked["total"] != order_snapshot["total"]:
+        raise ValueError("Тарифные условия изменились. Пересчитайте и подтвердите заказ заново.")
+    num = f"INV-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    cur = st.session_state.get("user_currency", "€")
+    amount_cur = (Decimal(rechecked["total"]) * RATES_DISPLAY.get(cur, Decimal("1"))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    rf_note = ""
+    if cur == "₽":
+        rf_note = "<p style='font-size:12px;color:#555'>Покупателям из России: для оплаты услуг казахстанскому юридическому лицу подходят российские банки, не включённые в блокирующие санкционные списки (SDN США и регламенты ЕС): ОТП Банк, Райффайзенбанк, ЮниКредит Банк, Кредит Европа Банк, Азиатско-Тихоокеанский Банк (АТБ), ББР Банк, БКС Банк, а также региональные и нишевые банки.</p>"
+    note = f"Подписка NAMECTUS: {rechecked['units_to_add']} ед. (ступень {rechecked['tier_label']}, {rechecked['tier_price_per_month']} €/ед./мес), срок {rechecked['period_label']}, скидка {rechecked['discount_percent']}%"
+    html = f"""<html><head><meta charset="utf-8"><title>Счёт {num}</title>
+<style>body{{font-family:Arial;padding:40px;color:#222}}h1{{font-size:20px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #999;padding:8px;text-align:left}}</style>
+</head><body>
+<h1>NAMECTUS - счёт на оплату</h1>
+<p>№ {num} от {datetime.now().strftime('%d.%m.%Y')}</p>
+<p>Клиент: {st.session_state.user_email}</p>
+<table><tr><th>Позиция</th><th>Без скидки</th><th>Скидка</th><th>Итого</th></tr>
+<tr><td>{note}</td><td>{rechecked['subtotal']} €</td><td>{rechecked['discount_amount']} € ({rechecked['discount_percent']}%)</td><td>{rechecked['total']} €</td></tr></table>
+<p><b>Итого к оплате: {rechecked['total']} € (~{int(amount_cur)} {cur})</b></p>
+<p style="font-size:12px;color:#555">Оплата зачисляется в тенге (KZT) на счёт продавца по курсу банка на день зачисления.</p>
+<p><b>Продавец:</b> Товарищество с ограниченной ответственностью &quot;NexserIT&quot;</p>
+<p><b>БИН:</b> 261040009781</p>
+<p><b>Юр. адрес:</b> 010000, Республика Казахстан, г. Астана, район Сарайшык, ж.м. Юго-Восток (правая сторона), ул. Тайказан, д. 38</p>
+<p><b>Банк:</b> АО &laquo;Банк ЦентрКредит&raquo; | <b>БИК:</b> KCJBKZKX | <b>КБе:</b> 17 | <b>IBAN (KZT):</b> KZ518562203159744865</p>
+<p><b>Директор:</b> Быстрицкая О.А.</p>
+{rf_note}
+<p>Оплата счёта означает согласие с условиями оферты (счёт-договор).</p>
+</body></html>"""
+    inv = {"num": num, "date": datetime.now().strftime("%d.%m.%Y"), "sum": f"{rechecked['total']} €", "html": html, "status": "pending", "action": "subscription_purchase", "action_data": {**rechecked, "idempotency_key": idempotency_key}}
+    st.session_state.invoices.append(inv)
+    db_log(st.session_state.user_email, "Счёт сформирован", f"{num} на {rechecked['total']} € ({rechecked['units_to_add']} ед.)")
+    db_sync_all()
+    return inv
 
-# =========================
-# БЕЗОПАСНАЯ ЗАГРУЗКА КЛЮЧЕЙ
-# =========================
-load_dotenv()
-YANDEX_CLIENT_ID = _secret("YANDEX_CLIENT_ID")
-YANDEX_CLIENT_SECRET = _secret("YANDEX_CLIENT_SECRET")
-YANDEX_REDIRECT_URI = _secret("YANDEX_REDIRECT_URI", "https://namectus-app-bcjbphr6biswigvrnz7a2g.streamlit.app/")
+def mark_invoice_awaiting(inv):
+    if inv.get("status") == "pending":
+        inv["status"] = "awaiting"
+        db_log(st.session_state.user_email, "Клиент сообщил об оплате", inv["num"])
+        db_sync_all()
 
-# =========================
-# ФАЙЛЫ ХРАНЕНИЯ
-# =========================
-HISTORY_FILE = "action_history.json"
-PROJECTS_FILE = "projects.json"
-TOKENS_FILE = "tokens.json"
+def apply_invoice_payment(inv):
+    if inv.get("status") == "paid":
+        return
+    d = inv.get("action_data", {})
+    units = int(d.get("units_to_add", 1))
+    days = int(d.get("period_days", 30))
+    now = datetime.now()
+    sub_end = st.session_state.get("sub_end")
+    if st.session_state.get("user_tariff") == "paid" and sub_end and sub_end > now:
+        st.session_state.paid_units = int(st.session_state.get("paid_units", 0)) + units
+    else:
+        st.session_state.user_tariff = "paid"
+        st.session_state.paid_units = units
+        st.session_state.sub_end = now + timedelta(days=days)
+    inv["status"] = "paid"
+    db_log(st.session_state.user_email, "Оплата подтверждена", f"{inv['num']} (+{units} ед.)")
+    db_sync_all()
 
-# =========================
-# ИНИЦИАЛИЗАЦИЯ SESSION_STATE
-# =========================
-if "user_currency" not in st.session_state: st.session_state.user_currency = "RUB"
-if "user_language" not in st.session_state: st.session_state.user_language = "ru"
-if "user_email" not in st.session_state: st.session_state.user_email = None
-if "user_tariff" not in st.session_state: st.session_state.user_tariff = None
-if "trial_end" not in st.session_state: st.session_state.trial_end = None
-if "sub_end" not in st.session_state: st.session_state.sub_end = None
-if "connected_accounts" not in st.session_state: st.session_state.connected_accounts = []
-if "extra_accounts" not in st.session_state: st.session_state.extra_accounts = 0
-if "auth_passed" not in st.session_state: st.session_state.auth_passed = False
-
-# Вспомогательные функции для тарифов
-def get_total_limit():
-    """Лимит — это количество ПРОЕКТов NAMECTUS, не кабинетов."""
-    if st.session_state.user_tariff == "trial":
-        return 5  # бета на 5 проектов
-    if not st.session_state.user_tariff:
-        return 0
-    return TARIFFS[st.session_state.user_tariff]["limit"] + st.session_state.extra_accounts
-
-# =========================
-# УПРАВЛЕНИЕ ПРОЕКТАМИ (КАТАЛОГ)
-# =========================
-def load_projects():
-    if os.path.exists(PROJECTS_FILE):
-        try:
-            with open(PROJECTS_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return []
-    return []
-
-def save_projects(projects):
-    with open(PROJECTS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(projects, f, ensure_ascii=False, indent=2)
-
-def add_project(name):
-    projects = load_projects()
-    if name not in projects:
-        projects.append(name)
-        save_projects(projects)
-
-def remove_project(name):
-    projects = load_projects()
-    if name in projects:
-        projects.remove(name)
-        save_projects(projects)
-
-# =========================
-# ИСТОРИЯ ДЕЙСТВИЙ
-# =========================
 def load_history():
     if os.path.exists(HISTORY_FILE):
         try:
-            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except:
+        except Exception:
             return {}
     return {}
 
 def save_history(data):
-    with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    try:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
-# =========================
-# ФУНКЦИИ ДЛЯ ПОДКЛЮЧЕНИЯ ЯНДЕКС ДИРЕКТ
-# =========================
 def exchange_code_for_token(code):
     try:
-        response = requests.post("https://oauth.yandex.ru/token", data={
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": YANDEX_CLIENT_ID,
-            "client_secret": YANDEX_CLIENT_SECRET
-        })
-        if response.status_code == 200:
-            return response.json().get("access_token")
+        r = requests.post(YANDEX_OAUTH_TOKEN, data={"grant_type": "authorization_code", "code": code, "client_id": YANDEX_CLIENT_ID, "client_secret": YANDEX_CLIENT_SECRET})
+        if r.status_code == 200:
+            return r.json().get("access_token")
     except Exception as e:
-        st.error(f"Ошибка: {e}")
+        st.error(f"Ошибка OAuth: {e}")
     return None
 
 def send_verification_code(email, code):
-    """Отправляет код подтверждения на почту через Resend."""
     try:
-        resend.Emails.send({
-            "from": "NAMECTUS <no-reply@namectus.com>",
-            "to": email,
-            "subject": f"Код подтверждения: {code}",
-            "html": f"""
-            <div style="font-family: Arial, sans-serif; padding: 20px;">
-                <h2>NAMECTUS — подтверждение регистрации</h2>
-                <p>Ваш код подтверждения:</p>
-                <h1 style="font-size: 32px; color: #2e7d32;">{code}</h1>
-                <p>Введите этот код в поле "Код из сообщения" для завершения регистрации.</p>
-                <p style="color: #666; font-size: 12px;">Если вы не запрашивали регистрацию в NAMECTUS, просто проигнорируйте это письмо.</p>
-            </div>
-            """
-        })
+        resend.Emails.send({"from": "NAMECTUS <no-reply@namectus.com>", "to": email, "subject": f"Код подтверждения: {code}", "html": f"<div style='font-family:Arial;padding:20px'><h2>NAMECTUS - подтверждение регистрации</h2><p>Ваш код:</p><h1 style='color:#2e7d32'>{code}</h1><p>Введите код в поле «Код из сообщения».</p></div>"})
         return True
     except Exception as e:
         print(f"Ошибка отправки письма: {e}")
         return False
 
 def generate_verification_code():
-    """Генерирует 6-значный код подтверждения."""
-    import random
     return str(random.randint(100000, 999999))
 
 def get_yandex_auth_url():
-    from urllib.parse import quote
     state = quote(st.session_state.get("user_email") or "")
-    return (f"https://oauth.yandex.ru/authorize?response_type=code"
-            f"&client_id={YANDEX_CLIENT_ID}"
-            f"&redirect_uri={YANDEX_REDIRECT_URI}"
-            f"&state={state}")
+    return f"{YANDEX_OAUTH_AUTH}?response_type=code&client_id={YANDEX_CLIENT_ID}&redirect_uri={YANDEX_REDIRECT_URI}&state={state}"
 
 def get_yandex_accounts():
-    """Список кабинетов Яндекса по ВСЕМ подключённым токенам пользователя."""
     tokens = dict(st.session_state.get("yandex_tokens") or {})
     legacy = st.session_state.get("yandex_token")
     if legacy and legacy not in tokens.values():
@@ -272,44 +288,28 @@ def get_yandex_accounts():
     if not tokens:
         st.session_state.ya_error = "Токена доступа нет."
         return []
-    all_accounts = {}
-    errors = []
+    all_accounts, errors = {}, []
     for key, token in tokens.items():
         headers = {"Authorization": f"Bearer {token}", "Accept-Language": "ru"}
         try:
-            # 1) Агентство: список клиентов этого токена
-            r = requests.post(
-                "https://api.direct.yandex.ru/json/v5/agencyclients",
-                headers=headers,
-                json={"method": "get", "params": {
-                    "SelectionCriteria": {},
-                    "FieldNames": ["Login", "ClientInfo", "ClientId", "Archived"]
-                }}
-            )
+            r = requests.post(YANDEX_API + "agencyclients", headers=headers, json={"method": "get", "params": {"SelectionCriteria": {}, "FieldNames": ["Login", "ClientInfo", "ClientId", "Archived"]}})
             data = r.json()
             got = []
             if "error" not in data:
                 res = data.get("result", {})
-                clients = res.get("Clients") or res.get("clients") or []
-                for c in clients:
+                for c in (res.get("Clients") or res.get("clients") or []):
                     name = c.get("ClientInfo", "") or c.get("Login", "")
                     if c.get("Archived") == "YES":
                         name += " (архив)"
                     got.append({"login": c.get("Login", ""), "name": name})
             else:
-                # 2) Не агентство: собственный кабинет этого токена
-                r2 = requests.post(
-                    "https://api.direct.yandex.ru/json/v5/clients",
-                    headers=headers,
-                    json={"method": "get", "params": {"FieldNames": ["Login", "ClientInfo"]}}
-                )
+                r2 = requests.post(YANDEX_API + "clients", headers=headers, json={"method": "get", "params": {"FieldNames": ["Login", "ClientInfo"]}})
                 data2 = r2.json()
                 if "error" in data2:
                     errors.append(f"{key}: {data2.get('error')}")
                     continue
                 res2 = data2.get("result", {})
-                own = res2.get("Clients") or res2.get("clients") or []
-                for c in own:
+                for c in (res2.get("Clients") or res2.get("clients") or []):
                     info = c.get("ClientInfo")
                     name = info if isinstance(info, str) else c.get("Login", "")
                     got.append({"login": c.get("Login", ""), "name": name or c.get("Login", "")})
@@ -325,7 +325,6 @@ def get_yandex_accounts():
     return sorted(all_accounts.values(), key=lambda x: str(x.get("name", "")).lower())
 
 def get_campaign_url(source, campaign_id, login=""):
-    """Прямая ссылка на кампанию в кабинете. NAMECTUS не управляет — перенаправляет."""
     if source == "yandex":
         if login:
             return f"https://direct.yandex.ru/dna/campaigns-edit?ulogin={login}&campaigns-ids={campaign_id}"
@@ -334,43 +333,29 @@ def get_campaign_url(source, campaign_id, login=""):
         return "https://ads.google.com/aw/campaigns"
     return "https://adsmanager.facebook.com"
 
-# =========================
-# АНАЛИЗ КАМПАНИЙ
-# =========================
 def fetch_yandex_scan():
-    """Реальные данные: кампании + статистика за 14 дней по подключённым кабинетам."""
-    import time
-    from datetime import date, timedelta
     tokens = st.session_state.get("yandex_tokens") or {}
-    legacy_token = st.session_state.get("yandex_token")
-    rows = []
-    errors = []
-    if not tokens and not legacy_token:
+    legacy = st.session_state.get("yandex_token")
+    rows, errors = [], []
+    if not tokens and not legacy:
         return pd.DataFrame(rows), ["Нет токена Яндекса: переподключите кабинет."]
-    today = date.today()
-    d_from = (today - timedelta(days=14)).isoformat()
-    d_to = (today - timedelta(days=1)).isoformat()
     for acc in st.session_state.connected_accounts:
         if acc.get("platform") != "yandex" or not acc.get("login"):
             continue
         login = acc["login"]
         project = acc.get("project", login)
-        # Берём токен, соответствующий этому логину (с fallback на старый)
-        token = tokens.get(login) or legacy_token
+        token = tokens.get(login) or legacy
         if not token:
             errors.append(f"{login}: нет токена для этого логина")
             continue
-        hdr = {"Authorization": f"Bearer {token}", "Accept-Language": "ru",
-               "Client-Login": login, "returnMoneyInMicros": "NO"}
+        hdr = {"Authorization": f"Bearer {token}", "Accept-Language": "ru", "Client-Login": login, "returnMoneyInMicros": "YES"}
         try:
-            r = requests.post("https://api.direct.yandex.ru/json/v5/campaigns", headers=hdr,
-                              json={"method": "get", "params": {"FieldNames": ["Id", "Name", "State", "Status"]}})
+            r = requests.post(YANDEX_API + "campaigns", headers=hdr, json={"method": "get", "params": {"FieldNames": ["Id", "Name", "State", "Status"]}})
             cdata = r.json()
             if "error" in cdata:
                 errors.append(f"{login}: {cdata.get('error')}")
                 continue
-            res = cdata.get("result", {})
-            camps = res.get("Campaigns") or res.get("campaigns") or []
+            camps = cdata.get("result", {}).get("Campaigns") or cdata.get("result", {}).get("campaigns") or []
         except Exception as e:
             errors.append(f"{login}: campaigns {e}")
             continue
@@ -379,26 +364,20 @@ def fetch_yandex_scan():
             continue
         names = {c["Id"]: c.get("Name", "") for c in camps}
         states = {c["Id"]: c.get("State", "") for c in camps}
-        ids = [c["Id"] for c in camps]
         try:
-            body = {"method": "get", "params": {
-                "ReportName": "namectus_scan",
-                "ReportType": "CAMPAIGN_PERFORMANCE_REPORT",
-                "SelectionCriteria": {},
-                "FieldNames": ["Date", "CampaignId", "Impressions", "Clicks", "Cost", "Conversions"],
-                "DateRangeType": "LAST_14_DAYS", "Format": "TSV", "IncludeVAT": "NO"}}
-            resp = requests.post("https://api.direct.yandex.ru/json/v5/reports", headers=hdr, json=body)
+            body = {"method": "get", "params": {"ReportName": "namectus_scan", "ReportType": "CAMPAIGN_PERFORMANCE_REPORT", "SelectionCriteria": {}, "FieldNames": ["Date", "CampaignId", "Impressions", "Clicks", "Cost", "Conversions"], "DateRangeType": "LAST_14_DAYS", "Format": "TSV", "IncludeVAT": "NO"}}
+            resp = requests.post(YANDEX_API + "reports", headers=hdr, json=body)
             tries = 0
             while resp.status_code in (201, 202) and tries < 10:
                 time.sleep(int(resp.headers.get("retryIn", 5)))
-                resp = requests.post("https://api.direct.yandex.ru/json/v5/reports", headers=hdr, json=body)
+                resp = requests.post(YANDEX_API + "reports", headers=hdr, json=body)
                 tries += 1
             if resp.status_code != 200:
-                errors.append(f"{login}: отчёт HTTP {resp.status_code} | {resp.text[:300]}")
+                errors.append(f"{login}: отчёт HTTP {resp.status_code}")
                 continue
             lines = [ln for ln in resp.text.splitlines() if ln.strip() and not ln.startswith("#")]
             if not lines:
-                errors.append(f"{login}: нет данных за 14 дней (кабинет, возможно, спит)")
+                errors.append(f"{login}: нет данных за 14 дней")
                 continue
             fields = ["Date", "CampaignId", "Impressions", "Clicks", "Cost", "Conversions"]
             for ln in lines:
@@ -409,22 +388,15 @@ def fetch_yandex_scan():
                 if not str(rec.get("Date", ""))[:4].isdigit():
                     continue
                 cid = rec.get("CampaignId", "")
-                rows.append({
-                    "project": project, "source": "yandex", "campaign_id": str(cid), "login": login,                    "campaign": names.get(int(cid), cid) if str(cid).isdigit() else cid,
-                    "date": rec.get("Date", ""), "impressions": int(float(rec.get("Impressions", 0) or 0)),
-                    "clicks": int(float(rec.get("Clicks", 0) or 0)), "cost": float(rec.get("Cost", 0) or 0) / 1_000_000,
-                    "conversions": float(rec.get("Conversions", 0) or 0),
-                    "status": states.get(int(cid), "") if str(cid).isdigit() else ""})
+                rows.append({"project": project, "source": "yandex", "campaign_id": str(cid), "login": login, "campaign": names.get(int(cid), cid) if str(cid).isdigit() else cid, "date": rec.get("Date", ""), "impressions": int(float(rec.get("Impressions", 0) or 0)), "clicks": int(float(rec.get("Clicks", 0) or 0)), "cost": float(rec.get("Cost", 0) or 0) / 1_000_000, "conversions": float(rec.get("Conversions", 0) or 0), "status": states.get(int(cid), "") if str(cid).isdigit() else ""})
         except Exception as e:
             errors.append(f"{login}: отчёт {e}")
     return pd.DataFrame(rows), errors
 
-
-def analyze_campaigns(df: pd.DataFrame):
+def analyze_campaigns(df):
     from namectus_engine import NamectusEngine
     engine = NamectusEngine()
     results = []
-
     for (project, campaign), camp_df in df.groupby(["project", "campaign"]):
         camp_df = camp_df.copy()
         camp_df["date"] = pd.to_datetime(camp_df["date"], errors="coerce")
@@ -435,12 +407,9 @@ def analyze_campaigns(df: pd.DataFrame):
         source = camp_df["source"].iloc[0]
         campaign_id = str(camp_df["campaign_id"].iloc[0])
         status = str(camp_df["status"].iloc[0]) if "status" in camp_df.columns else "active"
-
         total_spent = camp_df["cost"].sum()
         total_conv = camp_df["conversions"].sum()
         total_clicks = int(camp_df["clicks"].sum())
-        total_impressions = int(camp_df["impressions"].sum())
-
         half = camp_df["date"].max() - pd.Timedelta(days=7)
         prev_df = camp_df[camp_df["date"] <= half]
         cur_df = camp_df[camp_df["date"] > half]
@@ -450,267 +419,185 @@ def analyze_campaigns(df: pd.DataFrame):
         cur_cpa = cur_df["cost"].sum() / cur_conv if cur_conv > 0 else 0
         prev_ctr = prev_df["clicks"].sum() / prev_df["impressions"].sum() if prev_df["impressions"].sum() > 0 else 0
         cur_ctr = cur_df["clicks"].sum() / cur_df["impressions"].sum() if cur_df["impressions"].sum() > 0 else 0
-
-        # Рублёвый эквивалент проблемы — для сводки «предотвращённый слив»
         waste = float(total_spent) if (total_conv == 0 and total_spent > 0) else 0.0
         cpa_overpay = max(0.0, cur_cpa - prev_cpa) * cur_conv if prev_cpa > 0 else 0.0
         cur_imp = cur_df["impressions"].sum()
         cur_clk = cur_df["clicks"].sum()
-        cur_spend = cur_df["cost"].sum()
-        cpc = cur_spend / cur_clk if cur_clk > 0 else 0
+        cpc = cur_df["cost"].sum() / cur_clk if cur_clk > 0 else 0
         ctr_loss = max(0.0, prev_ctr - cur_ctr) * cur_imp * cpc if prev_ctr > 0 else 0.0
         overpay = round(waste + cpa_overpay + ctr_loss, 2)
-
         camp_login = str(camp_df["login"].iloc[0]) if "login" in camp_df.columns else ""
-        base = {"label": f"{project} / {campaign}", "source": source, "campaign_id": campaign_id,
-                "project": project, "campaign": campaign, "spend": round(float(total_spent), 2),
-                "days": int(total_days), "overpay": overpay, "login": camp_login}
+        base = {"label": f"{project} / {campaign}", "source": source, "campaign_id": campaign_id, "project": project, "campaign": campaign, "spend": round(float(total_spent), 2), "days": int(total_days), "overpay": overpay, "login": camp_login}
         if total_days < 7:
-            results.append({**base, "status": "data_accumulation",
-                            "problem": f"Доступно только {total_days} дн. данных", "actions": ["Наблюдать"]})
+            results.append({**base, "status": "data_accumulation", "problem": f"Доступно только {total_days} дн. данных", "actions": ["Наблюдать"]})
             continue
-
-        campaign_info = {
-            'days': total_days, 'spend': total_spent, 'currency': '₽',
-            'conversions': total_conv, 'clicks': total_clicks, 'status': status,
-            'budget_remaining': 0, 'daily_spend': total_spent / max(total_days, 1),
-            'previous_cpa': prev_cpa, 'current_cpa': cur_cpa,
-            'previous_ctr': prev_ctr, 'current_ctr': cur_ctr,
-            'broken_links_count': 0
-        }
-
-        alerts = engine.check_campaign(campaign_info)
+        info = {"days": total_days, "spend": total_spent, "currency": "₽", "conversions": total_conv, "clicks": total_clicks, "status": status, "budget_remaining": 0, "daily_spend": total_spent / max(total_days, 1), "previous_cpa": prev_cpa, "current_cpa": cur_cpa, "previous_ctr": prev_ctr, "current_ctr": cur_ctr, "broken_links_count": 0}
+        alerts = engine.check_campaign(info)
         if not alerts:
             results.append({**base, "status": "ok", "problem": "", "actions": []})
         else:
-            main_alert = alerts[0]
-            sev = "critical" if main_alert['severity'] == 'critical' else "warning"
-            results.append({**base, "status": sev, "problem": main_alert['description'],
-                            "actions": ["Исправить", "Наблюдать", "Игнорировать"]})
+            main = alerts[0]
+            sev = "critical" if main["severity"] == "critical" else "warning"
+            results.append({**base, "status": sev, "problem": main["description"], "actions": ["Исправить", "Наблюдать", "Игнорировать"]})
     return results
 
-# =========================
-# ФИЛЬТР СКРЫТЫХ (ТОЛЬКО ОДНА ФУНКЦИЯ, БЕЗ ДУБЛЕЙ)
-# =========================
 def filter_hidden(results, history):
     now = datetime.now()
-    filtered = []
+    out = []
     for res in results:
-        label = res["label"]
-        if label in history:
-            h = history[label]
-            if h.get("action") == "Закрыть" and h.get("session_closed"): continue
+        h = history.get(res["label"])
+        if h:
+            if h.get("action") == "Закрыть" and h.get("session_closed"):
+                continue
             if "hide_until" in h:
                 try:
-                    if now < datetime.strptime(h["hide_until"], "%d.%m.%Y %H:%M"): continue
-                except: pass
-        filtered.append(res)
-    return filtered
+                    if now < datetime.strptime(h["hide_until"], "%d.%m.%Y %H:%M"):
+                        continue
+                except Exception:
+                    pass
+        out.append(res)
+    return out
 
-# =========================
-# НАСТРОЙКА СТРАНИЦЫ
-# =========================
-st.set_page_config(page_title="Namectus", page_icon="", layout="wide")
+def render_subscription_calculator(key_prefix="calc"):
+    active_before = int(st.session_state.get("paid_units", 0)) if active_paid_period() else 0
+    cur = st.session_state.get("user_currency", "€")
+    st.markdown("#### 🧮 Калькулятор подписки")
+    st.caption("Единица подписки - один рекламный кабинет одного проекта в одной рекламной системе.")
+    mid_term = active_paid_period() and active_before > 0
+    if mid_term:
+        st.info(f"Сейчас активно единиц: {active_before}. Новая партия присоединится к текущему периоду.")
+        st.warning("Докупка в середине срока рассчитывается пропорционально оставшемуся сроку. Правило пропорции ещё не утверждено владельцем продукта, поэтому подтверждение заказа для докупки временно отключено (спецификация, п.11).")
+    col_u, col_p, col_c = st.columns([2, 2, 1])
+    with col_u:
+        raw_units = st.text_input("Количество единиц подписки", value=st.session_state.get(f"{key_prefix}_raw_units", "1"), key=f"{key_prefix}_raw_units", help="Целое положительное число")
+    with col_p:
+        period_days = st.selectbox("Период подписки", options=list(PERIOD_OPTIONS.keys()), format_func=lambda d: PERIOD_OPTIONS[d]["label"], key=f"{key_prefix}_period")
+    with col_c:
+        opts = list(RATES_DISPLAY.keys())
+        sel_cur = st.selectbox("Валюта", options=opts, index=opts.index(cur) if cur in opts else 0, key=f"{key_prefix}_cur")
+    st.session_state.user_currency = sel_cur
+    units_valid, units_val = False, 0
+    cleaned = (raw_units or "").strip()
+    if cleaned.isdigit() and int(cleaned) > 0:
+        units_val, units_valid = int(cleaned), True
+    else:
+        st.error("Введите целое положительное число единиц (от 1). Ноль, отрицательные, дробные и текст не принимаются.")
+    confirmed_key = f"{key_prefix}_confirmed_order"
+    confirmed = st.session_state.get(confirmed_key)
+    if confirmed and (not units_valid or confirmed["units_to_add"] != units_val or confirmed["period_days"] != period_days or confirmed["active_units_before"] != active_before):
+        st.session_state[confirmed_key] = None
+        confirmed = None
+    preview = calculate_subscription(units_val, period_days, active_before) if units_valid else None
+    if preview:
+        with st.container(border=True):
+            st.markdown("**Сумма платежа (предварительный расчёт)**")
+            m1, m2, m3 = st.columns(3)
+            with m1:
+                st.metric("Тарифная ступень", f"{preview['tier_price_per_month']} €/ед./мес", preview["tier_label"])
+            with m2:
+                st.metric("Скидка за срок", f"{preview['discount_percent']}%", f"-{preview['discount_amount']} €")
+            with m3:
+                st.metric("Предварительно", format_money(preview["total"], sel_cur))
+            st.caption(f"{preview['units_to_add']} ед. × {preview['tier_price_per_month']} € × ({preview['period_days']}/30) = {preview['subtotal']} € − {preview['discount_amount']} € = {preview['total']} €")
+    confirm_clicked = st.button("Подтвердить заказ", type="primary", disabled=(not units_valid or mid_term), use_container_width=True, key=f"{key_prefix}_btn_confirm")
+    if confirm_clicked and preview:
+        st.session_state[confirmed_key] = {**preview, "display_currency": sel_cur, "idempotency_key": secrets.token_hex(12)}
+        st.rerun()
+    confirmed = st.session_state.get(confirmed_key)
+    if confirmed:
+        with st.container(border=True):
+            st.markdown("### 🧾 Итого к оплате")
+            st.markdown(f"- Единиц: {confirmed['units_to_add']} (всего станет: {confirmed['active_units_after']})\n- Срок: {confirmed['period_label']}\n- Ступень: {confirmed['tier_label']} - {confirmed['tier_price_per_month']} €/ед./мес\n- До скидки: {confirmed['subtotal']} €\n- Скидка ({confirmed['discount_percent']}%): -{confirmed['discount_amount']} €\n- Итого: {format_money(confirmed['total'], sel_cur)}")
+            st.caption("Заказ зафиксирован в сессии. Подписка активируется только после подтверждения оплаты.")
+            if st.button("💳 Оплатить", type="primary", use_container_width=True, key=f"{key_prefix}_btn_pay"):
+                try:
+                    inv = create_invoice_from_order(confirmed, confirmed["idempotency_key"])
+                    st.session_state[confirmed_key] = None
+                    st.session_state.last_created_invoice = inv["num"]
+                    st.rerun()
+                except ValueError as err:
+                    st.error(str(err))
+                    st.session_state[confirmed_key] = None
+    if st.session_state.get("last_created_invoice"):
+        inv = next((i for i in st.session_state.invoices if i["num"] == st.session_state.last_created_invoice), None)
+        if inv:
+            st.success(f"✅ Счёт {inv['num']} на {inv['sum']} сформирован и сохранён в «Мои счета». Подписка активируется после подтверждения оплаты.")
+            c_dl, c_pay = st.columns(2)
+            with c_dl:
+                st.download_button("⬇ Скачать счёт (HTML)", data=inv["html"], file_name=f"{inv['num']}.html", mime="text/html", use_container_width=True, key=f"{key_prefix}_dl_inv")
+            with c_pay:
+                if inv["status"] == "pending" and st.button("Я оплатил", use_container_width=True, key=f"{key_prefix}_i_paid"):
+                    mark_invoice_awaiting(inv)
+                    st.rerun()
+                if is_admin() and inv["status"] in ("pending", "awaiting") and st.button("Подтвердить оплату (админ)", use_container_width=True, key=f"{key_prefix}_admin_paid"):
+                    apply_invoice_payment(inv)
+                    st.session_state.last_created_invoice = None
+                    st.rerun()
 
-# =========================
-# СЛОВАРЬ ПЕРЕВОДОВ
-# =========================
-LANG = {
-    "ru": {
-        "login": "Вход",
-        "register": "Регистрация",
-        "email_phone": "Почта или телефон",
-        "password": "Пароль",
-        "login_btn": "Войти",
-        "get_code": "Получить код",
-        "code_from_message": "Код из сообщения",
-        "create_password": "Придумай пароль",
-        "register_btn": "Зарегистрироваться",
-        "fill_all_fields": "Заполните все поля",
-        "check_code": "Проверь код (введи 1234) и заполни все поля",
-        "code_sent": "Код отправлен на {email} (Тестовый код: 1234)",
-        "choose_language": "Выберите язык",
-        "welcome": "Добро пожаловать в Namectus",
-        "start_free": "Начать бесплатно",
-        "choose_tariff": "Подключить тариф",
-        "trial_period": "У вас пробный период",
-        "days_left": "Осталось: {days} дней",
-        "your_tariff": "Ваш тариф: {tariff}",
-        "connect_ad_account": "Подключите рекламный кабинет",
-        "yandex": "Яндекс",
-        "google": "Google",
-        "meta": "Meta",
-        "scan": "Сканировать",
-        "connected": "Подключено",
-        "not_connected": "Не подключено",
-    },
-    "kz": {
-        "login": "Кіру",
-        "register": "Тіркелу",
-        "email_phone": "Пошта немесе телефон",
-        "password": "Құпия сөз",
-        "login_btn": "Кіру",
-        "get_code": "Код алу",
-        "code_from_message": "Хабарламадағы код",
-        "create_password": "Құпия сөз ойлап тап",
-        "register_btn": "Тіркелу",
-        "fill_all_fields": "Барлық өрістерді толтырыңыз",
-        "check_code": "Кодты тексеріңіз (1234 енгізіңіз) және барлық өрістерді толтырыңыз",
-        "code_sent": "Код {email} мекенжайына жіберілді (Сынақ коды: 1234)",
-        "choose_language": "Тілді таңдаңыз",
-        "welcome": "Namectus-қа қош келдіңіз",
-        "start_free": "Тегін бастау",
-        "choose_tariff": "Тарифті қосу",
-        "trial_period": "Сізде сынақ мерзімі бар",
-        "days_left": "Қалды: {days} күн",
-        "your_tariff": "Сіздің тарифіңіз: {tariff}",
-        "connect_ad_account": "Жарнама кабинетін қосыңыз",
-        "yandex": "Яндекс",
-        "google": "Google",
-        "meta": "Meta",
-        "scan": "Сканерлеу",
-        "connected": "Қосылды",
-        "not_connected": "Қосылмады",
-    },
-    "en": {
-        "login": "Login",
-        "register": "Register",
-        "email_phone": "Email or phone",
-        "password": "Password",
-        "login_btn": "Log in",
-        "get_code": "Get code",
-        "code_from_message": "Code from message",
-        "create_password": "Create password",
-        "register_btn": "Register",
-        "fill_all_fields": "Fill all fields",
-        "check_code": "Check code (enter 1234) and fill all fields",
-        "code_sent": "Code sent to {email} (Test code: 1234)",
-        "choose_language": "Choose language",
-        "welcome": "Welcome to Namectus",
-        "start_free": "Start for free",
-        "choose_tariff": "Choose tariff",
-        "trial_period": "You have a trial period",
-        "days_left": "Days left: {days}",
-        "your_tariff": "Your tariff: {tariff}",
-        "connect_ad_account": "Connect ad account",
-        "yandex": "Yandex",
-        "google": "Google",
-        "meta": "Meta",
-        "scan": "Scan",
-        "connected": "Connected",
-        "not_connected": "Not connected",
-    }
-}
+LANG = {"ru": {"login": "Вход", "register": "Регистрация", "email_phone": "Email", "password": "Пароль", "login_btn": "Войти", "get_code": "Получить код", "code_from_message": "Код из сообщения", "register_btn": "Зарегистрироваться", "fill_all_fields": "Заполните все поля"}, "kz": {"login": "Кіру", "register": "Тіркелу", "email_phone": "Email", "password": "Құпия сөз", "login_btn": "Кіру", "get_code": "Код алу", "code_from_message": "Хабарламадағы код", "register_btn": "Тіркелу", "fill_all_fields": "Барлық өрістерді толтырыңыз"}, "en": {"login": "Login", "register": "Register", "email_phone": "Email", "password": "Password", "login_btn": "Log in", "get_code": "Get code", "code_from_message": "Code from message", "register_btn": "Register", "fill_all_fields": "Fill all fields"}}
 
 def t(key):
-    """Получить перевод для текущего языка"""
-    lang = st.session_state.get("user_language", "ru")
-    return LANG.get(lang, LANG["ru"]).get(key, key)
+    return LANG.get(st.session_state.get("user_language", "ru"), LANG["ru"]).get(key, key)
 
-# =========================
-# НОВЫЙ ВХОДНОЙ ТАМБУР (SaaS-архитектура)
-# =========================
+def render_lang_selector(key):
+    idx = 0 if st.session_state.get("user_language", "ru") == "ru" else (1 if st.session_state.get("user_language") == "kz" else 2)
+    lang = st.selectbox("Язык", ["🇷🇺 Русский", "🇰🇿 Қазақша", "🇬🇧 English"], index=idx, label_visibility="collapsed", key=key)
+    if "Русский" in lang:
+        st.session_state.user_language = "ru"
+    elif "Қазақша" in lang:
+        st.session_state.user_language = "kz"
+    else:
+        st.session_state.user_language = "en"
 
-# Бета-доступ: сколько тестеров берём и на сколько дней
-BETA_LIMIT = 50   # мест в бете 
-BETA_DAYS = 30    # дней бета-доступа
-BETA_SCANS_PER_DAY = 5   # сканов в сутки для бета-тестеров
+defaults = {"user_currency": "€", "user_language": "ru", "user_email": None, "user_tariff": None, "trial_end": None, "sub_end": None, "paid_units": 0, "connected_accounts": [], "auth_passed": False, "invoices": [], "scan_archive": [], "projects": [], "scan_results": None, "scans_today": {"date": None, "count": 0}}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+if "history" not in st.session_state:
+    st.session_state.history = load_history()
 
-# 1. Структура тарифов 
-TARIFFS = {
-    "business": {"name": "Бизнес-клиент", "limit": 1, "price": 2000, "extra_price": 1000, "max_extra": None},
-    "agency_start": {"name": "Agency Start", "limit": 5, "price": 5000, "extra_price": 500, "max_extra": 18},
-    "agency": {"name": "Agency", "limit": 20, "price": 15000, "extra_price": 500, "max_extra": 45},
-    "agency_pro": {"name": "Agency Pro", "limit": 50, "price": 30000, "extra_price": 500, "max_extra": 90},
-    "enterprise": {"name": "Enterprise", "limit": 100, "price": 50000, "extra_price": 500, "max_extra": None}
-}
+def get_total_units_limit():
+    if st.session_state.user_tariff == "trial":
+        return BETA_UNITS_LIMIT
+    if st.session_state.user_tariff == "paid":
+        return int(st.session_state.get("paid_units", 0))
+    return 0
 
-# БАЗОВЫЕ ЦЕНЫ В ЕВРО (продуктовая константа, доступна всем экранам)
-PRICES_EUR = {
-    "trial":        {"price": 0,   "extra": 0,  "unit": "источник"},
-    "business":     {"price": 20,  "extra": 10, "unit": "источник"},
-    "agency_start": {"price": 50,  "extra": 5,  "unit": "проект"},
-    "agency":       {"price": 150, "extra": 5,  "unit": "проект"},
-    "agency_pro":   {"price": 300, "extra": 5,  "unit": "проект"},
-    "enterprise":   {"price": 500, "extra": 5,  "unit": "проект"},
-}
-RATES = {"€": 1, "$": 1.1, "₽": 100, "₸": 550}
+def get_days_left():
+    tariff = st.session_state.get("user_tariff")
+    end = st.session_state.get("trial_end") if tariff == "trial" else st.session_state.get("sub_end")
+    if not end:
+        return 0
+    try:
+        if isinstance(end, str):
+            end = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        return max(0, (end.date() - datetime.now().date()).days)
+    except Exception:
+        return 0
 
-def make_invoice(tariff_key, amount_eur=None, note="", action=None, action_data=None):
-    """Создаёт счёт и кладёт в архив. action: renew/switch/extra — что куплено."""
-    p = PRICES_EUR.get(tariff_key, {"price": 0, "extra": 0, "unit": "проект"})
-    amount = amount_eur if amount_eur is not None else p["price"]
-    num = f"INV-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    cur = st.session_state.get("user_currency", "€")
-    rate = RATES.get(cur, 1)
-    amount_cur = int(round(amount * rate, -1)) if cur in ("₽", "₸") else round(amount * rate)
-    t_name = TARIFFS[tariff_key]["name"] if tariff_key in TARIFFS else tariff_key
-    rf_note = ""
-    if cur == "₽":
-        rf_note = ("<p style='font-size:12px;color:#555'><b>Покупателям из России:</b> для оплаты услуг казахстанскому юридическому лицу "
-                   "подходят российские банки, не включённые в блокирующие санкционные списки (SDN США и регламенты ЕС): "
-                   "ОТП Банк, Райффайзенбанк, ЮниКредит Банк, Кредит Европа Банк, Азиатско-Тихоокеанский Банк (АТБ), ББР Банк, БКС Банк, "
-                   "а также региональные и нишевые банки (Инбанк, Банк Далена, Владбизнесбанк, Мурманский расчётный банк, Первый Инвестиционный Банк). "
-                   "Перечень актуален на дату выставления счёта.</p>")
-    html = f"""<html><head><meta charset="utf-8"><title>Счёт {num}</title>
-<style>body{{font-family:Arial;padding:40px;color:#222}}h1{{font-size:20px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #999;padding:8px;text-align:left}}</style>
-</head><body>
-<h1>NAMECTUS — счёт на оплату</h1>
-<p>№ {num} от {datetime.now().strftime('%d.%m.%Y')}</p>
-<p>Клиент: {st.session_state.user_email}</p>
-<table><tr><th>Позиция</th><th>Цена</th></tr>
-<tr><td>{note or ('Тариф «' + t_name + '», подписка 30 дней')}</td><td>{amount} € ({amount_cur} {cur})</td></tr>
-</table>
-<p><b>Итого: {amount} € ({amount_cur} {cur})</b></p>
-<p style="font-size:12px;color:#555">Оплата зачисляется в тенге (KZT) на счёт продавца по курсу банка на день зачисления.</p>
-<p><b>Продавец:</b> Товарищество с ограниченной ответственностью &quot;NexserIT&quot;</p>
-<p><b>БИН:</b> 261040009781</p>
-<p><b>Юр. адрес:</b> 010000, Республика Казахстан, г. Астана, район Сарайшык, ж.м. Юго-Восток (правая сторона), ул. Тайказан, д. 38</p>
-<p><b>Банк:</b> АО &laquo;Банк ЦентрКредит&raquo;</p>
-<p><b>БИК:</b> KCJBKZKX</p>
-<p><b>КБе:</b> 17</p>
-<p><b>IBAN (KZT):</b> KZ518562203159744865</p>
-<p><b>Директор:</b> Быстрицкая О.А.</p>
-{rf_note}
-<p>Оплата счёта означает согласие с условиями оферты (счёт-договор).</p>
-</body></html>"""
-    inv = {"num": num, "date": datetime.now().strftime("%d.%m.%Y"), "sum": f"{amount} €",
-           "html": html, "status": "pending", "action": action, "action_data": action_data or {}}
-    st.session_state.invoices.append(inv)
-    db_log(st.session_state.user_email, "Счёт сформирован", f"{num} на {amount} €")
-    return inv
+def check_access():
+    if not st.session_state.get("user_tariff"):
+        return False, "Подписка не выбрана"
+    days = get_days_left()
+    if days <= 0:
+        return False, "Срок действия подписки истёк"
+    return True, f"Осталось {days} дн."
 
-def apply_invoice(inv):
-    """Применяет покупку из счёта ТОЛЬКО после оплаты."""
-    a = inv.get("action")
-    d = inv.get("action_data", {})
-    if a == "renew":
-        st.session_state.sub_end = datetime.now() + timedelta(days=30)
-    elif a == "switch":
-        st.session_state.user_tariff = d.get("tariff", st.session_state.user_tariff)
-        st.session_state.sub_end = datetime.now() + timedelta(days=30)
-        st.session_state.extra_accounts = 0
-    elif a == "extra":
-        st.session_state.extra_accounts += 1
-    inv["status"] = "paid"
+def active_paid_period():
+    return st.session_state.get("user_tariff") == "paid" and st.session_state.get("sub_end") and st.session_state.sub_end > datetime.now()
 
-# 2. Инициализация переменных (Скелет мультивалютности и сессии)
-if "user_currency" not in st.session_state: st.session_state.user_currency = "RUB"
-if "user_language" not in st.session_state: st.session_state.user_language = "ru"
-if "user_email" not in st.session_state: st.session_state.user_email = None
-if "user_tariff" not in st.session_state: st.session_state.user_tariff = None
-if "trial_end" not in st.session_state: st.session_state.trial_end = None
-if "sub_end" not in st.session_state: st.session_state.sub_end = None
-if "connected_accounts" not in st.session_state: st.session_state.connected_accounts = []
-if "extra_accounts" not in st.session_state: st.session_state.extra_accounts = 0
-if "auth_passed" not in st.session_state: st.session_state.auth_passed = False
-if "invoices" not in st.session_state: st.session_state.invoices = []
-if "scan_archive" not in st.session_state: st.session_state.scan_archive = []
-if "projects" not in st.session_state: st.session_state.projects = []
+def count_beta_users():
+    if not sb:
+        return 0
+    try:
+        r = sb.table("users").select("email", count="exact").eq("tariff", "trial").execute()
+        return r.count or 0
+    except Exception:
+        return 0
 
-# =========================
-# ОБРАБОТКА ВОЗВРАТА С ЯНДЕКСА (до экрана входа!)
-# =========================
+def is_admin():
+    return (st.session_state.get("user_email") or "").lower() in ADMIN_EMAILS
+
 query_params = st.query_params
 if "code" in query_params and "yandex_token" not in st.session_state:
     token = exchange_code_for_token(query_params["code"])
@@ -721,195 +608,100 @@ if "code" in query_params and "yandex_token" not in st.session_state:
         if returned_email:
             st.session_state.user_email = returned_email
             st.session_state.auth_passed = True
-        
-        # Узнаём логин, под которым прошёл OAuth
         new_login = None
         try:
-            headers = {"Authorization": f"Bearer {token}", "Accept-Language": "ru"}
-            r = requests.post(
-                "https://api.direct.yandex.ru/json/v5/clients",
-                headers=headers,
-                json={"method": "get", "params": {"FieldNames": ["Login"]}}
-            )
+            r = requests.post(YANDEX_API + "clients", headers={"Authorization": f"Bearer {token}", "Accept-Language": "ru"}, json={"method": "get", "params": {"FieldNames": ["Login"]}})
             data = r.json()
-            if "result" in data:
-                clients = data["result"].get("Clients") or data["result"].get("clients") or []
-                if clients:
-                    new_login = clients[0].get("Login")
+            clients = data.get("result", {}).get("Clients") or data.get("result", {}).get("clients") or []
+            if clients:
+                new_login = clients[0].get("Login")
         except Exception as e:
             print(f"Не удалось узнать логин: {e}")
-        
-        # Сохраняем в новую таблицу, если узнали логин и есть email
         if new_login and returned_email and sb:
             try:
-                sb.table("yandex_tokens").upsert({
-                    "email": returned_email,
-                    "yandex_login": new_login,
-                    "token": token,
-                }).execute()
-                if "yandex_tokens" not in st.session_state:
-                    st.session_state.yandex_tokens = {}
-                st.session_state.yandex_tokens[new_login] = token
+                sb.table("yandex_tokens").upsert({"email": returned_email, "yandex_login": new_login, "token": token}).execute()
+                st.session_state.setdefault("yandex_tokens", {})[new_login] = token
             except Exception as e:
                 print(f"Не удалось сохранить токен: {e}")
-        
         st.query_params.clear()
         st.rerun()
-# Авто-загрузка хозяйства вернувшегося пользователя из базы
 if sb and st.session_state.get("user_email") and not st.session_state.get("db_loaded"):
     db_load_all(st.session_state.user_email)
     st.session_state.db_loaded = True
-
-# Сохраняем токен Яндекса в базу (один раз за сессию), чтобы не логиниться каждый раз
 if sb and st.session_state.get("auth_passed") and st.session_state.get("yandex_token") and not st.session_state.get("token_saved"):
     try:
-        sb.table("tokens").upsert({
-            "email": st.session_state.user_email,
-            "yandex_token": st.session_state.yandex_token,
-        }).execute()
+        sb.table("tokens").upsert({"email": st.session_state.user_email, "yandex_token": st.session_state.yandex_token}).execute()
         st.session_state.token_saved = True
     except Exception as e:
         print(f"Не удалось сохранить токен: {e}")
 
-# =========================
-# ЭКРАН 1: ВХОД И РЕГИСТРАЦИЯ (КОМПАКТНАЯ ШАПКА + НОВАЯ РЕГИСТРАЦИЯ + ПРОВЕРКА ПАРОЛЯ)
-# =========================
 if not st.session_state.auth_passed:
-
-    # Агрессивно убираем отступы сверху
-    st.markdown(
-        """
-        <style>
-        .block-container { 
-            padding-top: 0rem !important; 
-            padding-bottom: 0rem !important;
-            margin-top: -3rem; 
-        }
-        header[data-testid="stHeader"] { display: none; }
-        .password-hint { font-size: 12px; margin-top: 5px; }
-        .check { color: #28a745; }
-        .cross { color: #dc3545; }
-        </style>
-        """,
-        unsafe_allow_html=True
-    )
-
-    # Шапка в одну строку: Логотип, Название, Язык
-    col_logo, col_title, col_lang = st.columns([0.5, 3, 2])
-
-    with col_logo:
-        st.image("logo.png", width=60)
-
-    with col_title:
-        st.markdown("<h3 style='margin-top: 12px;'>NAMECTUS | Рекламный кабинет V1.0</h3>", unsafe_allow_html=True)
-
-    with col_lang:
-        current_idx = 0 if st.session_state.user_language == "ru" else (1 if st.session_state.user_language == "kz" else 2)
-        lang = st.selectbox(
-            "Язык",
-            ["🇷🇺 Русский", "🇰🇿 Қазақша", "🇬🇧 English"],
-            index=current_idx,
-            label_visibility="collapsed"
-        )
-        
-        if "Русский" in lang:
-            st.session_state.user_language = "ru"
-        elif "Қазақша" in lang:
-            st.session_state.user_language = "kz"
-        else:
-            st.session_state.user_language = "en"
-
-    # Тонкая линия разделитель
-    st.markdown("<div style='height: 5px;'></div>", unsafe_allow_html=True)
+    st.markdown("<style>.block-container{padding-top:0.5rem!important;padding-bottom:1rem!important;}header[data-testid='stHeader']{display:none;}.password-hint{font-size:12px;margin-top:5px;}.check{color:#28a745;}.cross{color:#dc3545;}</style>", unsafe_allow_html=True)
+    cl, ct, cg = st.columns([0.6, 3.4, 1.5])
+    with cl:
+        render_logo(55)
+    with ct:
+        st.markdown("### NAMECTUS | Контроль маркетинга V1.0")
+    with cg:
+        render_lang_selector("lang_login")
     st.divider()
-
-    # ЦЕНТРИРОВАНИЕ ФОРМЫ
-    col_empty1, col_form, col_empty2 = st.columns([1, 2, 1])
-
-    with col_form:
+    _, cf, _ = st.columns([1, 2, 1])
+    with cf:
         tab_login, tab_reg = st.tabs([t("login"), t("register")])
-
         with tab_login:
             with st.form("login_form"):
-                email = st.text_input(t("email_phone"), key="login_email_tz1")
-                password = st.text_input(t("password"), type="password", key="login_pass_tz1")
+                email = st.text_input(t("email_phone"), key="login_email")
+                password = st.text_input(t("password"), type="password", key="login_pass")
                 submitted = st.form_submit_button(t("login_btn"), type="primary", use_container_width=True)
-
             if submitted:
                 if email and password:
                     if sb:
                         try:
-                            user_data = sb.table("users").select("*").eq("email", email).execute()
-                            if not user_data.data:
+                            ud = sb.table("users").select("*").eq("email", email).execute()
+                            if not ud.data:
                                 st.error("Пользователь не найден. Зарегистрируйтесь.")
+                            elif verify_password(password, ud.data[0].get("password", "")):
+                                st.session_state.user_email = email
+                                st.session_state.auth_passed = True
+                                st.rerun()
                             else:
-                                user = user_data.data[0]
-                                if verify_password(password, user.get("password", "")):
-                                    st.session_state.user_email = email
-                                    st.session_state.auth_passed = True
-                                    st.rerun()
-                                else:
-                                    st.error("Неверный пароль")
+                                st.error("Неверный пароль")
                         except Exception as e:
                             st.error(f"Ошибка входа: {e}")
                     else:
                         st.warning("База данных недоступна")
                 else:
                     st.warning(t("fill_all_fields"))
-
         with tab_reg:
             if not st.session_state.get("disclaimer_accepted"):
                 with st.container(border=True):
                     st.markdown("### 🔒 Как работает NAMECTUS")
-                    st.markdown("Мы **не меняем** ваши настройки, **не управляем** бюджетами и **не передаём** данные третьим лицам. Вы предоставляете NAMECTUS права **только на чтение** ваших рекламных кабинетов.")
+                    st.markdown("Мы не меняем ваши настройки, не управляем бюджетами и не передаём данные третьим лицам. Вы предоставляете NAMECTUS права только на чтение ваших рекламных кабинетов.")
                     if st.checkbox("Я понял(а) и согласен(на)", key="disclaimer_cb"):
                         st.session_state.disclaimer_accepted = True
                         st.rerun()
                 st.stop()
-
-            # Поля ввода
             reg_email = st.text_input("Email", key="reg_email_new")
             reg_pass = st.text_input(t("password"), type="password", key="reg_pass_new")
             reg_pass_confirm = st.text_input("Подтвердите пароль", type="password", key="reg_pass_confirm_new")
-            
-            # 1. Динамическая проверка пароля
-            has_latin = any('a' <= c <= 'z' or 'A' <= c <= 'Z' for c in reg_pass)
-            has_cyrillic = any('а' <= c.lower() <= 'я' or c.lower() == 'ё' for c in reg_pass)
-            
-            checks = {
-                "length": len(reg_pass) >= 8,
-                "upper": any('A' <= c <= 'Z' for c in reg_pass),
-                "lower": any('a' <= c <= 'z' for c in reg_pass),
-                "digit": any(c.isdigit() for c in reg_pass),
-                "special": any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in reg_pass)
-            }
-            
-            # Пароль надежный, если выполнены правила И нет кириллицы
-            is_strong = checks["length"] and checks["upper"] and checks["digit"] and has_latin and not has_cyrillic
-            
-            # Рисуем подсказки
-            hint_html = "<div class='password-hint'>"
-            hint_html += "<span class='check'>✓</span> Минимум 8 символов<br>" if checks["length"] else "<span class='cross'>✗</span> Минимум 8 символов<br>"
-            hint_html += "<span class='check'>✓</span> Латинская заглавная (A-Z)<br>" if checks["upper"] else "<span class='cross'>✗</span> Латинская заглавная (A-Z)<br>"
-            hint_html += "<span class='check'>✓</span> Латинская строчная (a-z)<br>" if checks["lower"] else "<span class='cross'>✗</span> Латинская строчная (a-z)<br>"
-            hint_html += "<span class='check'>✓</span> Цифра<br>" if checks["digit"] else "<span class='cross'>✗</span> Цифра<br>"
-            hint_html += "<span class='check'>✓</span> Спецсимвол (!@#$%^&*)<br>" if checks["special"] else "<span class='cross'>✗</span> Спецсимвол (!@#$%^&*)<br>"
-            hint_html += "</div>"
-            
-            st.markdown(hint_html, unsafe_allow_html=True)
-            
-            # Явная ругань на русские буквы
+            has_latin = any("a" <= c <= "z" or "A" <= c <= "Z" for c in reg_pass)
+            has_cyrillic = any("а" <= c.lower() <= "я" or c.lower() == "ё" for c in reg_pass)
+            checks = {"length": len(reg_pass) >= 8, "upper": any("A" <= c <= "Z" for c in reg_pass), "lower": any("a" <= c <= "z" for c in reg_pass), "digit": any(c.isdigit() for c in reg_pass), "special": any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in reg_pass)}
+            is_strong = checks["length"] and checks["upper"] and checks["lower"] and checks["digit"] and has_latin and not has_cyrillic
+            hint = "<div class='password-hint'>"
+            for key, label in [("length", "Минимум 8 символов"), ("upper", "Латинская заглавная (A-Z)"), ("lower", "Латинская строчная (a-z)"), ("digit", "Цифра"), ("special", "Спецсимвол (!@#$%^&*)")]:
+                hint += ("<span class='check'>✓</span> " if checks[key] else "<span class='cross'>✗</span> ") + label + "<br>"
+            hint += "</div>"
+            st.markdown(hint, unsafe_allow_html=True)
             if has_cyrillic:
-                st.warning("⚠️ В пароле русские буквы! Переключи раскладку на английскую — пароль пишется только латиницей.")
-
-            # 2. Кнопка "Получить код"
+                st.warning("⚠️ В пароле русские буквы! Переключите раскладку на английскую.")
             if st.button(t("get_code"), use_container_width=True, key="btn_get_code_new"):
                 if not reg_email or not reg_pass or not reg_pass_confirm:
                     st.warning(t("fill_all_fields"))
                 elif "@" not in reg_email:
-                    st.error("Пока регистрация только по почте. Вход по телефону появится позже.")
+                    st.error("Регистрация доступна только по email.")
                 elif reg_pass != reg_pass_confirm:
-                    st.error("Пароли не совпадают! Проверьте поле 'Подтвердите пароль'.")
+                    st.error("Пароли не совпадают!")
                 elif not is_strong:
                     st.error("Пароль слишком слабый! Выполните все требования выше.")
                 else:
@@ -925,15 +717,10 @@ if not st.session_state.auth_passed:
                             st.success(f"Код отправлен на {reg_email}. Проверьте почту.")
                         else:
                             st.error("Не удалось отправить код. Попробуйте позже.")
-            # 3. Поле для кода (ВСЕГДА показывается)
             reg_code = st.text_input(t("code_from_message"), key="reg_code_new")
-            
-            # 4. Кнопка "Зарегистрироваться"
             if st.button(t("register_btn"), type="primary", use_container_width=True, key="btn_reg_new"):
                 if not reg_code or not reg_email or not reg_pass or not reg_pass_confirm:
                     st.warning(t("fill_all_fields"))
-                elif "@" not in reg_email:
-                    st.error("Пока регистрация только по почте. Вход по телефону появится позже.")
                 elif reg_email != st.session_state.get("verification_email"):
                     st.error("Email не совпадает с тем, на который был отправлен код.")
                 elif reg_code != st.session_state.get("verification_code"):
@@ -943,448 +730,205 @@ if not st.session_state.auth_passed:
                 elif not is_strong:
                     st.error("Пароль слишком слабый!")
                 else:
-                    # Сохраняем пользователя с хэшированным паролем
                     if sb:
                         try:
-                            sb.table("users").upsert({
-                                "email": reg_email,
-                                "password": hash_password(reg_pass),
-                                "tariff": None,
-                                "sub_end": None,
-                                "trial_end": None,
-                                "extra_accounts": 0,
-                                "currency": "€",
-                            }).execute()
+                            sb.table("users").upsert({"email": reg_email, "password": hash_password(reg_pass), "tariff": None, "sub_end": None, "trial_end": None, "extra_accounts": 0, "currency": "€"}).execute()
                         except Exception as e:
                             print(f"Ошибка сохранения: {e}")
                     st.session_state.user_email = reg_email
                     st.session_state.auth_passed = True
                     st.rerun()
     st.stop()
-# =========================
-# ЭКРАН 2: ОНБОРДИНГ (ВЫБОР ТАРИФА)
-# =========================
+
 if st.session_state.user_tariff is None:
-    import streamlit.components.v1 as components
-
-    # БАЗОВАЯ ВАЛЮТА ПРОДУКТА — ЕВРО
-    PRICES_EUR = {
-        "business":     {"price": 20,  "extra": 10, "unit": "источник трафика"},
-        "agency_start": {"price": 50,  "extra": 5,  "unit": "проект"},
-        "agency":       {"price": 150, "extra": 5,  "unit": "проект"},
-        "agency_pro":   {"price": 300, "extra": 5,  "unit": "проект"},
-        "enterprise":   {"price": 500, "extra": 5,  "unit": "проект"},
-    }
-    RATES = {"€": 1, "$": 1.1, "₽": 100, "₸": 550}
-    SYMBOLS = ["€", "$", "₽", "₸"]
-
-    # Шапка
     h1, h2, h3 = st.columns([0.5, 4, 2])
     with h1:
-        st.image("logo.png", width=50)
+        render_logo(50)
     with h2:
-        st.markdown("<h3 style='margin-top: 8px;'>NAMECTUS | Рекламный кабинет V1.0</h3>", unsafe_allow_html=True)
+        st.markdown("### NAMECTUS | Контроль маркетинга V1.0")
     with h3:
-        components.html("""
-        <div id='nc_clock' style='color:#9aa0a6; font-size:13px; text-align:right; padding-top:12px;'></div>
-        <script>
-        function nc_tick(){
-            var n = new Date();
-            document.getElementById('nc_clock').innerText =
-                n.toLocaleDateString('ru-RU') + ' ' + n.toLocaleTimeString('ru-RU');
-        }
-        nc_tick();
-        setInterval(nc_tick, 1000);
-        </script>
-        """, height=45)
+        render_lang_selector("lang_onboard")
     st.divider()
-
-    # CSS для зелёной кнопки
-    st.markdown("""
-    <style>
-    div[data-testid="stButton"] button[kind="primary"] {
-        background-color: #2e7d32 !important;
-        color: white !important;
-    }
-    div[data-testid="stButton"] button[kind="primary"]:hover {
-        background-color: #1b5e20 !important;
-    }
-    </style>
-    """, unsafe_allow_html=True)
-
     st.markdown(f"### 👋 Добро пожаловать, {st.session_state.user_email}!")
-    st.markdown("NAMECTUS следит за вашей рекламой и находит проблемы до того, как они сольют бюджет.")
-
-    # ТРИ КОЛОНКИ: триал | пустая | платные
-    col_trial, col_gap, col_paid = st.columns([2, 0.5, 1.2])
-
-    with col_trial:
-        st.markdown("###  Попробовать бесплатно")
-        st.caption(f"{BETA_DAYS} дней • до 5 проектов")
-        # Делим колонку пополам: кнопка займёт половину ширины col_trial
-        btn_col1, btn_col2 = st.columns([1, 1])
-        with btn_col1:
-            if st.button("Начать бесплатный период", type="primary", use_container_width=True, key="btn_trial_green"):
-                st.session_state.user_tariff = "trial"
-                st.session_state.trial_end = datetime.now() + timedelta(days=BETA_DAYS)
-                st.rerun()
-
-    with col_paid:
-        st.markdown("### 💎 Платные тарифы")
-        
-        cur = st.selectbox("Валюта", SYMBOLS,
-                           index=SYMBOLS.index(st.session_state.user_currency) if st.session_state.user_currency in SYMBOLS else 0,
-                           key="cur_select_onboard")
-        st.session_state.user_currency = cur
-
-        def price(eur):
-            v = eur * RATES[cur]
-            v = int(round(v, -1)) if cur in ("₽", "₸") else int(round(v))
-            return f"{v:,} {cur}".replace(",", " ")
-
-        options_keys = ["business", "agency_start", "agency", "agency_pro", "enterprise"]
-        options_text = [
-            f"Бизнес-клиент — {price(20)}/мес — 1 источник",
-            f"Agency Start — {price(50)}/мес — до 5 проектов",
-            f"Agency — {price(150)}/мес — до 20 проектов",
-            f"Agency Pro — {price(300)}/мес — до 50 проектов",
-            f"Enterprise — {price(500)}/мес — от 100 проектов",
-        ]
-        chosen = st.selectbox("Тариф", options_text, key="tariff_select_onboard")
-        chosen_key = options_keys[options_text.index(chosen)]
-
-        if st.button("Подключить тариф", use_container_width=True, key="btn_pick_tariff"):
-            st.session_state.terms_tariff = chosen_key
-
-    # --- Всплывающее окно с условиями тарифа ---
-    @st.dialog("📄 Условия тарифа")
-    def show_terms_dialog():
-        k = st.session_state.terms_tariff
-        info = TARIFFS[k]
-        p = PRICES_EUR[k]
-        st.markdown(f"### «{info['name']}»")
-        st.markdown(f"""
-- Базовая цена: **{price(p['price'])}/мес** (фиксировано в евро: {p['price']} €)
-- Включено: **{info['limit']}** {p['unit']}
-- Дополнительная единица: **+{price(p['extra'])}/мес** за {p['unit']}{' (максимум ' + str(info['max_extra']) + ')' if info['max_extra'] else ' (без лимита)'}
-- Оплата: картой или по счёту для юрлиц. Подписка — 30 дней.
-""")
-        agree = st.checkbox("Я ознакомился(ась) с условиями и согласен(на)", key="agree_terms_dlg")
-        if agree:
-            if st.button("💳 Получить счёт и активировать", type="primary", use_container_width=True, key="btn_activate_dlg"):
-                make_invoice(k, action="switch", action_data={"tariff": k})
-                st.session_state.terms_tariff = None
-                st.session_state.invoice_ready = True
-                st.rerun()
-
-    # Показываем окошко, если выбран тариф
-    if st.session_state.get("terms_tariff"):
-        show_terms_dialog()
-
-    # Сообщение после активации
-    if st.session_state.get("invoice_ready"):
-        st.success("✅ Тариф активирован! Счёт сохранён в архив (кнопка скачивания появится следующим шагом).")
-
+    st.markdown("NAMECTUS анализирует рекламные данные, выявляет значимые отклонения и формирует понятные диагностические сигналы.")
+    ct, cc = st.columns([1, 1.6])
+    with ct:
+        with st.container(border=True):
+            st.markdown("### 🧪 Бета-доступ (бесплатно)")
+            st.markdown(f"- Срок: {BETA_DAYS} дней\n- Лимит: до {BETA_UNITS_LIMIT} единиц (кабинетов)\n- До {BETA_SCANS_PER_DAY} сканирований в сутки")
+            if st.button("Начать бесплатный период", type="primary", use_container_width=True, key="btn_trial_start"):
+                if count_beta_users() >= BETA_LIMIT:
+                    st.error("Бета-набор закрыт: мест больше нет. Оформите подписку через калькулятор.")
+                else:
+                    st.session_state.user_tariff = "trial"
+                    st.session_state.trial_end = datetime.now() + timedelta(days=BETA_DAYS)
+                    db_sync_all()
+                    st.rerun()
+    with cc:
+        with st.container(border=True):
+            render_subscription_calculator(key_prefix="onboard_calc")
     st.stop()
 
-# =========================
-# ЭКРАН 3: ШАПКА РАБОЧЕГО ПРОСТРАНСТВА
-# =========================
-import math
-# Авто-загрузка хозяйства из базы (один раз за сессию)
 if sb and st.session_state.get("user_email") and not st.session_state.get("db_loaded"):
-    if not st.session_state.invoices and not st.session_state.projects:
-        db_load_all(st.session_state.user_email)
+    db_load_all(st.session_state.user_email)
     st.session_state.db_loaded = True
 
-# БОКОВАЯ ПАНЕЛЬ
 with st.sidebar:
-    st.image("logo.png", width=60)
-
-    # --- Тариф: продлить или сменить ---
-    with st.expander("💎 Продлить или сменить тариф"):
+    render_logo(55)
+    with st.expander("💳 Подписка и калькулятор единиц"):
         k = st.session_state.user_tariff
-        t_name = "Пробный период" if k == "trial" else TARIFFS[k]["name"]
-        st.caption(f"Текущий: {t_name}")
-        p = PRICES_EUR.get(k, {"price": 0, "extra": 0, "unit": "проект"})
-        if k != "trial":
-            if st.button(f"🔄 Продлить (+{p['price']} €)", use_container_width=True, key="sb_renew"):
-                make_invoice(k, note=f"Продление тарифа «{t_name}», подписка 30 дней", action="renew")
-                st.session_state.invoice_ready = True
-                st.rerun()
-        keys = ["business", "agency_start", "agency", "agency_pro", "enterprise"]
-        texts = []
-        for x in keys:
-            if x == "business":
-                texts.append(f"{TARIFFS[x]['name']} — {PRICES_EUR[x]['price']} €/мес — 1 источник")
-            elif x == "enterprise":
-                texts.append(f"{TARIFFS[x]['name']} — {PRICES_EUR[x]['price']} €/мес — от 100 проектов")
-            else:
-                texts.append(f"{TARIFFS[x]['name']} — {PRICES_EUR[x]['price']} €/мес — до {TARIFFS[x]['limit']} проектов")
-        choice = st.selectbox("Выбрать тариф", texts, key="sb_tariff_choice")
-        if st.button("💳 Сформировать счёт", use_container_width=True, key="sb_switch"):
-            new_tariff = keys[texts.index(choice)]
-            make_invoice(new_tariff, note=f"Переход на тариф «{TARIFFS[new_tariff]['name']}», подписка 30 дней", action="switch", action_data={"tariff": new_tariff})
-            st.session_state.invoice_ready = True
-            st.rerun()
-
-    # --- Подключённые проекты (справочно, добавление — только с главного экрана) ---
-    with st.expander(f"📂 Подключённые проекты — {len(st.session_state.projects)}"):
+        st.caption("Текущий статус: " + ("Бета-период" if k == "trial" else f"Активно единиц: {st.session_state.paid_units}"))
+        if st.button("🧮 Открыть калькулятор подписки", use_container_width=True, key="sb_open_calc"):
+            st.session_state.show_calc_dialog = True
+    with st.expander(f"📂 Проекты - {len(st.session_state.projects)}"):
         if st.session_state.projects:
             for p in sorted(st.session_state.projects, key=lambda x: x["name"]):
                 sources = [a for a in st.session_state.connected_accounts if a.get("project") == p["name"]]
-                with st.expander(f"{p['name']} • источников: {len(sources)}"):
+                with st.expander(f"{p['name']} • единиц: {len(sources)}"):
                     if sources:
                         labels = {"yandex": "🔴 Яндекс.Директ", "google": "🔵 Google Ads", "meta": "🔷 Meta Ads"}
                         for a in sources:
-                            st.caption(labels.get(a["platform"], a["platform"]))
+                            st.caption(f"{labels.get(a['platform'], a['platform'])} ({a.get('login', '')})")
                     else:
-                        st.caption("Источники не подключены.")
+                        st.caption("Кабинеты не подключены.")
         else:
             st.caption("Пока нет проектов.")
-
     with st.expander("🧾 Мои счета"):
-        pending = [i for i in st.session_state.invoices if i.get("status", "pending") == "pending"]
+        unpaid = [i for i in st.session_state.invoices if i.get("status") in ("pending", "awaiting")]
         paid = [i for i in st.session_state.invoices if i.get("status") == "paid"]
-
-        st.markdown("**Активные:**")
-        if pending:
-            for idx, inv in enumerate(reversed(pending)):
-                if st.button(f"⏳ {inv['num']} • {inv['date']} • {inv['sum']}", use_container_width=True, key=f"inv_row_{idx}_{inv['num']}"):
+        st.markdown("Ожидают оплаты:")
+        if unpaid:
+            for idx, inv in enumerate(reversed(unpaid)):
+                tag = "⏳" if inv["status"] == "pending" else "🕓"
+                if st.button(f"{tag} {inv['num']} • {inv['date']} • {inv['sum']}", use_container_width=True, key=f"inv_row_{idx}_{inv['num']}"):
                     st.session_state.view_invoice = inv["num"]
         else:
-            st.caption("Нет активных счетов.")
-
+            st.caption("Нет неоплаченных счетов.")
         if paid:
             st.divider()
-            st.markdown("**Оплаченные:**")
-            for idx, inv in enumerate(reversed(paid)):
+            st.markdown("Оплаченные:")
+            for inv in reversed(paid):
                 st.caption(f"✅ {inv['num']} • {inv['date']} • {inv['sum']}")
-
         if st.session_state.get("view_invoice"):
             inv = next((i for i in st.session_state.invoices if i["num"] == st.session_state.view_invoice), None)
             if inv:
                 st.divider()
-                st.caption(f"Клиент: {st.session_state.user_email}")
-                st.caption(f"Итого: {inv['sum']}")
-                st.caption("Статус: Сформирован")
-                st.caption("Продавец: NAMECTUS (счёт-договор)")
-                col1, col2 = st.columns([2, 1])
-                with col1:
-                    st.download_button("⬇ Скачать", data=inv["html"], file_name=inv["num"] + ".html", mime="text/html", key="sb_dl_view")
-                with col2:
-                    if st.button("✓ Оплачен", key="mark_paid_view"):
-                        apply_invoice(inv)
+                st.caption(f"Счёт: {inv['num']} • Итого: {inv['sum']} • Статус: {inv['status']}")
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.download_button("⬇ Скачать", data=inv["html"], file_name=f"{inv['num']}.html", mime="text/html", key="sb_dl_view")
+                with c2:
+                    if inv["status"] == "pending" and st.button("Я оплатил", key="sb_i_paid"):
+                        mark_invoice_awaiting(inv)
+                        st.rerun()
+                    if is_admin() and inv["status"] in ("pending", "awaiting") and st.button("Подтвердить оплату", key="sb_admin_paid"):
+                        apply_invoice_payment(inv)
                         st.session_state.view_invoice = None
                         st.rerun()
-                if st.button("Закрыть просмотр", key="sb_close_view"):
+                if st.button("Закрыть", key="sb_close_view"):
                     st.session_state.view_invoice = None
                     st.rerun()
-
-    # --- Архив сканирований: год → месяц → дата ---
     with st.expander("📊 Архив сканирований"):
-        archive = st.session_state.scan_archive
-        if archive:
-            years = sorted(set(r["date"].year for r in archive), reverse=True)
-            for year in years:
-                with st.expander(f"📅 {year}"):
-                    months_in_year = sorted(set(r["date"].month for r in archive if r["date"].year == year), reverse=True)
-                    for month in months_in_year:
-                        month_name = ["Январь","Февраль","Март","Апрель","Май","Июнь","Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"][month-1]
-                        with st.expander(f"{month_name} {year}"):
-                            reports = [r for r in archive if r["date"].year == year and r["date"].month == month]
-                            for r in sorted(reports, key=lambda x: x["date"], reverse=True):
-                                if st.button(f"📄 {r['date'].strftime('%d.%m.%Y')}", use_container_width=True, key=f"scan_row_{r['date'].strftime('%Y%m%d')}"):
-                                    st.session_state.view_scan = r["date"].strftime("%Y%m%d")
+        if st.session_state.scan_archive:
+            for r in sorted(st.session_state.scan_archive, key=lambda x: x["date"], reverse=True):
+                st.caption(f"📄 {r['date'].strftime('%d.%m.%Y %H:%M')} - сигналов: {r.get('errors', 0)}")
         else:
-            st.caption("Здесь будут сохранённые отчёты.")
-            st.info("Появится после подключения реальных данных.")
+            st.caption("История проверок появится после запуска сканирования.")
 
-def get_days_left():
-    """Сколько дней осталось по тарифу (календарно: сегодня = день 1)."""
-    tariff = st.session_state.get("user_tariff", "trial")
-    end_date = st.session_state.get("trial_end") if tariff == "trial" else st.session_state.get("sub_end")
-    if not end_date:
-        return 0
-    try:
-        if isinstance(end_date, str):
-            end_date = datetime.fromisoformat(end_date.replace('Z', '+00:00'))
-        return max(0, (end_date.date() - datetime.now().date()).days)
-    except Exception:
-        return 0
+@st.dialog("🧮 Калькулятор подписки NAMECTUS")
+def show_calculator_dialog():
+    render_subscription_calculator(key_prefix="modal_calc")
+    if st.button("✖ Закрыть окно", key="close_calc_dlg"):
+        st.session_state.show_calc_dialog = False
+        st.rerun()
 
+if st.session_state.get("show_calc_dialog"):
+    show_calculator_dialog()
 
-def check_access():
-    """Проверяет, есть ли у пользователя активный доступ (триал или подписка)."""
-    tariff = st.session_state.get("user_tariff")
-    if not tariff:
-        return False, "Тариф не выбран"
-    
-    days = get_days_left()
-    if days <= 0:
-        return False, f"Доступ истёк ({tariff})"
-    
-    return True, f"Осталось {days} дней"
-
-# Компактные отступы + зелёная кнопка сканирования
-st.markdown("""
-<style>
-h3, h4 { margin-top: 0.3rem !important; margin-bottom: 0.3rem !important; }
-hr { margin: 0.5rem 0 !important; }
-div[data-testid="stButton"] button[kind="primary"] {
-    background-color: #2e7d32 !important;
-    color: white !important;
-}
-</style>
-""", unsafe_allow_html=True)
-
-# Шапка: логотип, название и локальное время
+st.markdown("<style>h3,h4{margin-top:0.3rem!important;margin-bottom:0.3rem!important;}hr{margin:0.5rem 0!important;}div[data-testid='stButton'] button[kind='primary']{background-color:#2e7d32!important;color:#fff!important;}</style>", unsafe_allow_html=True)
 h1, h2, h3 = st.columns([0.5, 4, 2])
 with h1:
-    st.image("logo.png", width=50)
+    render_logo(50)
 with h2:
-    st.markdown("<h3 style='margin-top: 8px;'>NAMECTUS | Рекламный кабинет V1.0</h3>", unsafe_allow_html=True)
+    st.markdown("### NAMECTUS | Контроль маркетинга V1.0")
 with h3:
-    components.html("""
-    <div id='nc_clock' style='color:#9aa0a6; font-size:13px; text-align:right; padding-top:12px;'></div>
-    <script>
-    function nc_tick(){
-        var n = new Date();
-        document.getElementById('nc_clock').innerText =
-            n.toLocaleDateString('ru-RU') + ' ' + n.toLocaleTimeString('ru-RU');
-    }
-    nc_tick();
-    setInterval(nc_tick, 1000);
-    </script>
-    """, height=45)
+    render_lang_selector("lang_work")
 st.divider()
 
-# Инфо-панель: email, тариф, дни
-col_info1, col_info2, col_info3 = st.columns([3, 1, 2])
-with col_info1:
+current_units = len(st.session_state.connected_accounts)
+total_units_limit = get_total_units_limit()
+days = get_days_left()
+i1, i2, i3 = st.columns([2.5, 2, 1.5])
+with i1:
     st.markdown(f"**{st.session_state.user_email}**")
-with col_info2:
-    tariff_name = "Пробный период" if st.session_state.user_tariff == "trial" else TARIFFS[st.session_state.user_tariff]["name"]
-    st.markdown(f"💎 {tariff_name}")
-with col_info3:
-    days = get_days_left()
-    st.markdown(f"⏳ Осталось: {days} дней")
+with i2:
     if st.session_state.user_tariff == "trial":
-        end = st.session_state.trial_end
-        if end:
-            st.caption(f"🧪 Бета-доступ до {end.strftime('%d.%m.%Y')}")
-if st.session_state.user_tariff == "trial" and 0 < days <= 2:
-    st.warning(f"⏳ Пробный период закончится через {days} дн.! Выберите платный тариф, чтобы NAMECTUS продолжил следить за рекламой: боковая панель → «Продлить или сменить тариф».")
-
-# Инициализация навигации
-if "nav_screen" not in st.session_state:
-    st.session_state.nav_screen = "scan"
-if "view_mode" not in st.session_state:
-    st.session_state.view_mode = None
-if "selected_project" not in st.session_state:
-    st.session_state.selected_project = None
-if "selected_category" not in st.session_state:
-    st.session_state.selected_category = None
-if "selected_campaign" not in st.session_state:
-    st.session_state.selected_campaign = None
-if "scan_results" not in st.session_state:
-    st.session_state.scan_results = None
-if "scans_today" not in st.session_state:
-    st.session_state.scans_today = {"date": None, "count": 0}
-if "history" not in st.session_state:
-    st.session_state.history = load_history()
-
+        st.markdown(f"🧪 Бета-доступ • Единиц: {current_units} из {total_units_limit}")
+    else:
+        st.markdown(f"💎 Подписка • Единиц: {current_units} из {total_units_limit}")
+with i3:
+    st.markdown(f"⏳ Осталось: {days} дн.")
+if st.session_state.user_tariff == "trial" and 0 < days <= 3:
+    st.warning(f"⏳ Пробный период закончится через {days} дн. Откройте калькулятор в боковой панели, чтобы оформить доступ.")
 st.divider()
 
-if st.session_state.user_tariff in ["trial", "business"]:
-    current_cabs = len(st.session_state.connected_accounts)
-else:
-    current_cabs = len(st.session_state.projects)
-total_limit = get_total_limit()
-if st.session_state.user_tariff in ["trial", "business"]:
-    unit_name = "источник"
-else:
-    unit_name = "проект"
-
-# 1. СНАЧАЛА: сканирование (компактная зелёная кнопка) или напоминалка
-if current_cabs > 0:
+if current_units > 0:
     if st.session_state.pop("just_connected", False):
-        st.success("✅ Кабинет подключён! Теперь NAMECTUS будет мониторить его автоматически.")
+        st.success("✅ Рекламный кабинет подключён! Нажмите «Сканировать» для проверки кампаний.")
     if st.button("🔍 Сканировать", type="primary", key="btn_scan_main"):
-
         has_access, msg = check_access()
         today = datetime.now().date()
         if st.session_state.scans_today.get("date") != today:
             st.session_state.scans_today = {"date": today, "count": 0}
         if not has_access:
-            st.error(f"⏳ {msg}. Продлите подписку в боковой панели → «Продлить или сменить тариф».")
+            st.error(f"⏳ {msg}. Оформите или продлите подписку через калькулятор в боковой панели.")
         elif st.session_state.user_tariff == "trial" and st.session_state.scans_today["count"] >= BETA_SCANS_PER_DAY:
             st.error(f"⏳ Лимит сканов на сегодня исчерпан ({BETA_SCANS_PER_DAY} в сутки). Завтра лимит обновится.")
         else:
-            with st.spinner("🔄 Читаем реальные данные кабинетов..."):
+            with st.spinner("🔄 Читаем данные подключённых кабинетов..."):
                 try:
                     df, scan_errors = fetch_yandex_scan()
                     if df.empty:
                         st.warning("Из кабинетов пока нет данных. " + ("; ".join(scan_errors) if scan_errors else ""))
                     else:
-                        results = analyze_campaigns(df)
-                        results = filter_hidden(results, st.session_state.history)
+                        results = filter_hidden(analyze_campaigns(df), st.session_state.history)
                         st.session_state.scan_results = results
                         if scan_errors:
                             st.caption("Часть кабинетов не читается: " + "; ".join(scan_errors))
-                        if not results:
-                            st.warning("Нет данных")
-                        else:
-                            crit = [r for r in results if r["status"] == "critical"]
-                            warn = [r for r in results if r["status"] == "warning"]
-                            drain = sum(r.get("overpay", 0) for r in results if r["status"] in ("critical", "warning"))
-                            hours = len(results) * 15 / 60
-                            st.session_state.scan_summary = {
-                                "cabs": int(df["project"].nunique()),
-                                "errors": len(crit) + len(warn),
-                                "critical": len(crit),
-                                "warning": len(warn),
-                                "drain": round(drain, 2),
-                                "hours": int(hours),
-                                "minutes": int(round((hours - int(hours)) * 60)),
-                            }
-                        db_log(st.session_state.user_email, "Сканирование", f"найдено результатов: {len(results)}")
+                        crit = [r for r in results if r["status"] == "critical"]
+                        warn = [r for r in results if r["status"] == "warning"]
+                        drain = sum(r.get("overpay", 0) for r in results if r["status"] in ("critical", "warning"))
+                        hours = len(results) * 15 / 60
+                        summary = {"cabs": int(df["project"].nunique()), "errors": len(crit) + len(warn), "critical": len(crit), "warning": len(warn), "drain": round(drain, 2), "hours": int(hours), "minutes": int(round((hours - int(hours)) * 60))}
+                        st.session_state.scan_summary = summary
+                        st.session_state.scan_archive.append({"date": datetime.now(), "errors": summary["errors"]})
+                        db_log(st.session_state.user_email, "Сканирование", f"результатов: {len(results)}")
                         st.session_state.scans_today["count"] += 1
-                        st.session_state.nav_screen = "scan"
                         st.rerun()
                 except Exception as e:
-                    st.error(f"Ошибка: {e}")
+                    st.error(f"Ошибка сканирования: {e}")
 else:
-    col_msg, col_empty = st.columns([3, 1])
-    with col_msg:
-        st.info("Подключите хотя бы один рекламный кабинет, чтобы начать сканирование.")
+    st.info("Подключите хотя бы один рекламный кабинет (единицу подписки), чтобы начать сканирование.")
 
-# --- РЕЗУЛЬТАТЫ СКАНА: сводка + проекты по алфавиту, раскрывающиеся ---
-if st.session_state.get("scan_results"):
+if st.session_state.get("scan_results") is not None:
     results = st.session_state.scan_results
     s = st.session_state.get("scan_summary", {})
     problems = filter_hidden([r for r in results if r["status"] in ("critical", "warning")], st.session_state.history)
     if s:
-        st.caption(
-            f"✅ Проверено рекламных кабинетов: {s.get('cabs', 0)} • "
-            f"🎯 Найдено ошибок: {s.get('errors', 0)} • "
-            f"💸 Предотвращён слив бюджета (при исправлении): {s.get('drain', 0)} ₽ • "
-            f"⏳ Сэкономлено: {s.get('hours', 0)} ч {s.get('minutes', 0)} мин ручного анализа"
-        )
+        st.caption(f"✅ Проверено проектов: {s.get('cabs', 0)} • 🎯 Сигналов: {s.get('errors', 0)} • 💸 Потенциальный перерасход: {s.get('drain', 0)} ₽ • ⏳ Сэкономлено: {s.get('hours', 0)} ч {s.get('minutes', 0)} мин")
     if not problems:
-        st.success("✅ Проблем не найдено: все кампании здоровы.")
+        st.success("✅ Отклонений не найдено: все проверенные кампании в норме.")
     else:
         for p in sorted(set(r["project"] for r in problems)):
             pr = [r for r in problems if r["project"] == p]
             crit = len([r for r in pr if r["status"] == "critical"])
-            head = f"📂 {p} — ошибок: {len(pr)}" + (f", из них критичных: {crit}" if crit else "")
+            head = f"📂 {p} - сигналов: {len(pr)}" + (f", критичных: {crit}" if crit else "")
             with st.expander(head):
                 for r in sorted(pr, key=lambda x: (x["status"] != "critical", x["campaign"])):
                     icon = "🔴" if r["status"] == "critical" else "🟡"
-                    with st.expander(f"{icon} {r['campaign']} — {r['problem']}"):
-                        st.markdown(f"**Период:** последние {r.get('days', 14)} дн. • **Расход кампании:** {r.get('spend', 0)} ₽")
-                        st.markdown("**Что проверить:**")
-                        st.markdown("• Формы заявки на сайте\n• Поисковые запросы\n• Объявления и креативы")
+                    with st.expander(f"{icon} {r['campaign']} - {r['problem']}"):
+                        st.markdown(f"Период: последние {r.get('days', 14)} дн. • Расход: {r.get('spend', 0)} ₽")
+                        st.markdown("Что проверить:\n• Формы заявки на сайте\n• Поисковые запросы\n• Объявления и креативы")
                         url = get_campaign_url(r["source"], r["campaign_id"], r.get("login", ""))
                         st.markdown(f"🔗 [Открыть кампанию в кабинете]({url})")
                         c1, c2, c3 = st.columns(3)
@@ -1395,8 +939,8 @@ if st.session_state.get("scan_results"):
                                 st.rerun()
                         with c2:
                             if st.button("⏸ Игнорировать 24 ч", key=f"ignore_{r['label']}"):
-                                hide_until = datetime.now() + timedelta(hours=24)
-                                st.session_state.history[r["label"]] = {"action": "Игнорировать", "date": datetime.now().strftime("%d.%m.%Y %H:%M"), "hide_until": hide_until.strftime("%d.%m.%Y %H:%M")}
+                                hu = datetime.now() + timedelta(hours=24)
+                                st.session_state.history[r["label"]] = {"action": "Игнорировать", "date": datetime.now().strftime("%d.%m.%Y %H:%M"), "hide_until": hu.strftime("%d.%m.%Y %H:%M")}
                                 save_history(st.session_state.history)
                                 st.rerun()
                         with c3:
@@ -1406,110 +950,51 @@ if st.session_state.get("scan_results"):
                                 st.rerun()
 st.divider()
 
-# 2. ПОТОМ: подключение кабинетов (названия — обычным текстом)
-st.markdown("#### Подключите рекламный кабинет")
-col_y, col_g, col_m = st.columns(3)
-paid_active = st.session_state.user_tariff == "trial" or any(i.get("status") == "paid" for i in st.session_state.invoices)
-
-with col_y:
+st.markdown("#### Подключить рекламный кабинет")
+cy, cg, cm = st.columns(3)
+with cy:
     st.markdown("**🔴 Яндекс.Директ**")
     if st.button("Подключить Яндекс", use_container_width=True, key="btn_yandex"):
-        if not paid_active:
-            st.error("💳 Оплатите счёт, после чего подключайте кабинеты и проекты.")
-        elif current_cabs >= total_limit:
-            st.session_state.show_limit_dialog = True
-        elif not st.session_state.get("yandex_token"):
+        if total_units_limit <= 0:
+            st.error("💳 У вас пока нет активных единиц подписки. Откройте калькулятор в боковой панели.")
+        elif current_units >= total_units_limit:
+            st.session_state.show_calc_dialog = True
+        elif not st.session_state.get("yandex_token") and not st.session_state.get("yandex_tokens"):
             st.session_state.ask_yandex_login = True
         else:
             st.session_state.show_yandex_dialog = True
     if st.session_state.get("ask_yandex_login"):
-        st.markdown(f'<a href="{get_yandex_auth_url()}" style="color:#90caf9;font-weight:bold;">🔐 Войти в Яндекс.Директ и разрешить доступ (только чтение)</a>', unsafe_allow_html=True)
+        st.markdown(f'<a href="{get_yandex_auth_url()}" style="color:#90caf9;font-weight:bold;">🔐 Войти в Яндекс.Директ и разрешить чтение</a>', unsafe_allow_html=True)
     if st.session_state.get("oauth_ok"):
         st.session_state.oauth_ok = False
         st.session_state.show_yandex_dialog = True
-with col_g:
+with cg:
     st.markdown("**🔵 Google Ads**")
     st.button("Скоро", use_container_width=True, disabled=True, key="btn_soon_g")
-with col_m:
+with cm:
     st.markdown("**🔷 Meta Ads**")
     st.button("Скоро", use_container_width=True, disabled=True, key="btn_soon_m")
 
-# --- ОКНО ВЫБОРА ПРОЕКТА (универсальное для всех платформ) ---
-@st.dialog("📁 Подключение источника")
-def show_project_dialog():
-    platform = st.session_state.show_project_dialog
-    labels = {"yandex": "Яндекс.Директ", "google": "Google Ads", "meta": "Meta Ads"}
-    label = labels.get(platform, platform)
-    st.markdown(f"Подключаем **{label}**")
-    st.caption("Назовите проект, к которому будет привязан этот источник.")
-
-    if st.session_state.projects:
-        st.markdown("**Существующие проекты:**")
-        for p in st.session_state.projects:
-            if st.button(f"📂 {p['name']}", use_container_width=True, key=f"proj_pick_{p['name']}"):
-                st.session_state.connected_accounts.append({
-                    "platform": platform,
-                    "name": f"{label} • {p['name']}",
-                    "project": p["name"],
-                    "date": datetime.now()
-                })
-                st.session_state.show_project_dialog = False
-                st.session_state.source_ready = f"{label} подключён к проекту «{p['name']}»!"
-                st.rerun()
-        st.divider()
-
-    st.markdown("**Или создать новый проект:**")
-    new_name = st.text_input("Название проекта", placeholder="Например: Магазин цветов", key="new_project_name")
-    if st.button("➕ Создать и подключить", type="primary", use_container_width=True, key="btn_create_project"):
-        if not new_name.strip():
-            st.error("Введите название проекта.")
-        else:
-            existing = next((p for p in st.session_state.projects if p["name"].lower() == new_name.strip().lower()), None)
-            project_name = existing["name"] if existing else new_name.strip()
-            if existing is None:
-                st.session_state.projects.append({"name": project_name, "created": datetime.now()})
-            st.session_state.connected_accounts.append({
-                "platform": platform,
-                "name": f"{label} • {project_name}",
-                "project": project_name,
-                "date": datetime.now()
-            })
-            st.session_state.show_project_dialog = False
-            st.session_state.source_ready = f"{label} подключён к проекту «{project_name}»!"
-            db_log(st.session_state.user_email, "Подключён кабинет", f"{label} → {project_name}")
-            st.rerun()
-
-if st.session_state.get("show_project_dialog"):
-    show_project_dialog()
-
-# --- ОКНО ВЫБОРА КАБИНЕТОВ ЯНДЕКСА (реальные данные из API) ---
 @st.dialog("🔴 Подключение Яндекс.Директ")
 def show_yandex_dialog():
     if st.button("✖ Закрыть окно", key="close_ydx"):
         st.session_state.show_yandex_dialog = False
         st.session_state.ya_accounts = None
         st.rerun()
-
-    st.caption("Шаг 1. Отметьте кабинеты, которые подключаем.")
-    if "ya_accounts" not in st.session_state or not st.session_state.ya_accounts:
+    st.caption("Шаг 1. Выберите рекламные кабинеты (1 кабинет в проекте = 1 единица подписки).")
+    if not st.session_state.get("ya_accounts"):
         with st.spinner("Получаем список кабинетов из Яндекса..."):
             st.session_state.ya_accounts = get_yandex_accounts()
     accounts = st.session_state.ya_accounts
     if not accounts:
-        err = st.session_state.get("ya_error", "")
-        st.warning(f"Яндекс не отдал список кабинетов. {err or 'Проверьте, что в приложении на oauth.yandex.ru включено право «Яндекс.Директ API».'}")
+        st.warning(f"Яндекс не вернул список кабинетов. {st.session_state.get('ya_error', '') or 'Проверьте права приложения на oauth.yandex.ru.'}")
         return
-    options = {}
-    for a in accounts:
-        options[f"{a['login']} — {a['name']}"] = a
+    options = {f"{a['login']} - {a['name']}": a for a in accounts}
     picked = st.multiselect("Кабинеты", list(options.keys()))
-    st.caption("Шаг 2. В какой проект положить выбранные кабинеты?")
+    st.caption("Шаг 2. Укажите проект для выбранных кабинетов:")
     if st.session_state.projects:
         mode = st.radio("Проект", ["Создать новый", "Выбрать существующий"], horizontal=True)
-        if mode == "Выбрать существующий":
-            project_name = st.selectbox("Существующий проект", [p["name"] for p in st.session_state.projects])
-        else:
-            project_name = st.text_input("Название нового проекта", placeholder="Например: Магазин цветов")
+        project_name = st.selectbox("Существующий проект", [p["name"] for p in st.session_state.projects]) if mode == "Выбрать существующий" else st.text_input("Название нового проекта", placeholder="Например: Магазин цветов")
     else:
         project_name = st.text_input("Название проекта", placeholder="Например: Магазин цветов")
     if st.button("✅ Подключить выбранные", type="primary", use_container_width=True):
@@ -1519,400 +1004,25 @@ def show_yandex_dialog():
         if not project_name or not project_name.strip():
             st.error("Введите название проекта.")
             return
-        # Проверяем лимит по проектам, а не по кабинетам
-        current_projects = len(st.session_state.projects)
-        pname = project_name.strip()
-        is_new_project = not any(p["name"] == pname for p in st.session_state.projects)
-        if is_new_project and current_projects >= total_limit:
-            st.error(f"Лимит тарифа исчерпан: создано {current_projects} проектов из {total_limit}. Создать ещё один нельзя — расширьте тариф.")
+        slots = total_units_limit - len(st.session_state.connected_accounts)
+        if len(picked) > slots:
+            st.error(f"Недостаточно свободных единиц: выбрано {len(picked)}, доступно {max(0, slots)}. Докупите единицы в калькуляторе.")
             return
         pname = project_name.strip()
         if not any(p["name"] == pname for p in st.session_state.projects):
             st.session_state.projects.append({"name": pname, "created": datetime.now()})
         for key in picked:
             a = options[key]
-            st.session_state.connected_accounts.append({
-                "platform": "yandex",
-                "name": f"Яндекс.Директ • {a['login']}",
-                "project": pname,
-                "login": a["login"],
-                "date": datetime.now()
-            })
+            st.session_state.connected_accounts.append({"platform": "yandex", "name": f"Яндекс.Директ • {a['login']}", "project": pname, "login": a["login"], "date": datetime.now()})
         st.session_state.show_yandex_dialog = False
-        st.session_state.source_ready = f"Подключено кабинетов: {len(picked)} → проект «{pname}»!"
         st.session_state.just_connected = True
         db_log(st.session_state.user_email, "Подключены кабинеты", f"{len(picked)} → {pname}")
+        db_sync_all()
         st.rerun()
 
 if st.session_state.get("show_yandex_dialog"):
     show_yandex_dialog()
-
-if st.session_state.get("source_ready"):
-    msg = st.session_state.source_ready
-    st.session_state.source_ready = None
-    components.html(f"""
-    <div id='okmsg' style='background:#14532d;color:#86efac;padding:10px 16px;border-radius:8px;font-size:14px;'>✅ {msg}</div>
-    <script>setTimeout(function(){{document.getElementById('okmsg').style.display='none';}},180000);</script>
-    """, height=60)
-
-# --- ОКНО ЛИМИТА (самодостаточное) ---
-@st.dialog("🛒 Расширение возможностей")
-def show_limit_dialog():
-    if st.button("✖ Закрыть окно", key="close_lim"):
-        st.session_state.show_limit_dialog = False
-        st.rerun()
-    PR = {
-        "trial":        {"price": 0,   "extra": 0,  "unit": "источник"},
-        "business":     {"price": 20,  "extra": 10, "unit": "источник"},
-        "agency_start": {"price": 50,  "extra": 5,  "unit": "проект"},
-        "agency":       {"price": 150, "extra": 5,  "unit": "проект"},
-        "agency_pro":   {"price": 300, "extra": 5,  "unit": "проект"},
-        "enterprise":   {"price": 500, "extra": 5,  "unit": "проект"},
-    }
-    k = st.session_state.user_tariff
-    t_name = "Пробный период" if k == "trial" else TARIFFS[k]["name"]
-    p = PR.get(k, PR["business"])
-    extra = st.session_state.extra_accounts
-    max_extra = TARIFFS[k]["max_extra"] if k in TARIFFS else None
-    unit_plural = "источники" if p["unit"] == "источник" else "проекты"
-    can_buy = (k != "trial") and ((max_extra is None) or (extra < max_extra))
-
-    st.markdown(f"Тариф «{t_name}»: доступные {unit_plural} закончились.")
-
-    if can_buy:
-        if st.button(f"➕ Купить ещё 1 {p['unit']} (+{p['extra']} €/мес)", use_container_width=True, key="dlg_buy_extra"):
-            make_invoice(k, amount_eur=p["extra"], note=f"Дополнительный {p['unit']}, +1 мес", action="extra")
-            st.session_state.show_limit_dialog = False
-            st.session_state.invoice_ready = True
-            st.rerun()
-        if max_extra is not None:
-            st.caption(f"Ваш тариф позволяет докупить не более {max_extra} {unit_plural}. Уже докуплено: {extra}.")
-    else:
-        st.caption("Докупка мест на этом тарифе недоступна — выберите тариф выше.")
-
-    st.markdown("**Или перейти на другой тариф:**")
-    keys = ["business", "agency_start", "agency", "agency_pro", "enterprise"]
-    texts = []
-    for x in keys:
-        if x == "business":
-            texts.append(f"{TARIFFS[x]['name']} — {PR[x]['price']} €/мес — 1 источник")
-        elif x == "enterprise":
-            texts.append(f"{TARIFFS[x]['name']} — {PR[x]['price']} €/мес — от 100 проектов")
-        else:
-            texts.append(f"{TARIFFS[x]['name']} — {PR[x]['price']} €/мес — до {TARIFFS[x]['limit']} проектов")
-    choice = st.selectbox("Выбрать тариф", texts, key="dlg_new_tariff")
-    if st.button("💳 Сформировать счёт", type="primary", use_container_width=True, key="dlg_switch"):
-        new_tariff = keys[texts.index(choice)]
-        make_invoice(new_tariff, note=f"Переход на тариф «{TARIFFS[new_tariff]['name']}», подписка 30 дней", action="switch", action_data={"tariff": new_tariff})
-        st.session_state.show_limit_dialog = False
-        st.session_state.invoice_ready = True
-        st.rerun()
-
-if st.session_state.get("show_limit_dialog"):
-    show_limit_dialog()
-
-if st.session_state.get("invoice_ready") and st.session_state.invoices:
-    inv = st.session_state.invoices[-1]
-    st.success(f"✅ Счёт {inv['num']} на {inv['sum']} сформирован. Услуга активируется после оплаты (кнопка «✓ Оплачен» в боковушке, раздел «Мои счета»).")
-    st.download_button("⬇ Скачать счёт", data=inv["html"], file_name=inv["num"] + ".html", mime="text/html", key="dl_last_invoice")
-    st.session_state.invoice_ready = False
-
 st.divider()
-
-# 3. В КОНЦЕ: справочная информация
-# Показываем лимит по проектам
-current_projects = len(st.session_state.projects)
-st.markdown(f"📁 Проектов: {current_projects} из {total_limit}  •  🔌 Кабинетов: {current_cabs}")
-st.progress(min(current_projects / total_limit, 1.0) if total_limit > 0 else 0)# Сохраняем всё в базу при каждом действии
+st.markdown(f"🔌 Активных единиц подписки: {current_units} из {total_units_limit} • 📂 Проектов: {len(st.session_state.projects)}")
+st.progress(min(current_units / total_units_limit, 1.0) if total_units_limit > 0 else 0)
 db_sync_all()
-
-# =========================
-# ЭКРАН 2: ВЫБОР РЕЖИМА
-# =========================
-if st.session_state.nav_screen == "choose_mode":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    st.markdown("### Как посмотреть результаты?")
-    
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        if st.button("📁 По проектам", use_container_width=True, type="primary"):
-            st.session_state.view_mode = "projects"
-            st.session_state.nav_screen = "projects_list"
-            st.rerun()
-    
-    with col2:
-        if st.button("⚠ По критичности", use_container_width=True, type="primary"):
-            st.session_state.view_mode = "problems"
-            st.session_state.nav_screen = "categories_list"
-            st.rerun()
-
-# =========================
-# ЭКРАН 3: СПИСОК ПРОЕКТОВ
-# =========================
-elif st.session_state.nav_screen == "projects_list":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    st.markdown("### 📁 Выберите проект")
-    
-    results = st.session_state.scan_results
-    projects = list(set(r["project"] for r in results if r["status"] != "ok"))
-    
-    if not projects:
-        st.success("✅ Все проблемы отработаны!")
-        if st.button("🔄 Новое сканирование"):
-            st.session_state.scan_results = None
-            st.session_state.nav_screen = "scan"
-            st.rerun()
-        st.stop()
-    
-    for proj in projects:
-        proj_problems = [r for r in results if r["project"] == proj and r["status"] != "ok"]
-        critical_count = len([r for r in proj_problems if r["status"] == "critical"])
-        warning_count = len([r for r in proj_problems if r["status"] == "warning"])
-        
-        st.markdown("---")
-        col1, col2 = st.columns([4, 1])
-        with col1:
-            st.markdown(f"#### 📁 {proj}")
-            if critical_count > 0: st.caption(f"🔴 Критично: {critical_count}")
-            if warning_count > 0: st.caption(f"🟡 Требует внимания: {warning_count}")
-        with col2:
-            if st.button("👉 Открыть", key=f"proj_{proj}"):
-                st.session_state.selected_project = proj
-                st.session_state.nav_screen = "categories_in_project"
-                st.rerun()
-    
-    if st.button("️ Назад к выбору режима"):
-        st.session_state.nav_screen = "choose_mode"
-        st.rerun()
-
-# =========================
-# ЭКРАН 4: КАТЕГОРИИ В ПРОЕКТЕ
-# =========================
-elif st.session_state.nav_screen == "categories_in_project":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    proj = st.session_state.selected_project
-    st.markdown(f"###  {proj}")
-    st.markdown("Выберите категорию проблем:")
-    
-    results = st.session_state.scan_results
-    proj_results = [r for r in results if r["project"] == proj and r["status"] != "ok"]
-    
-    if not proj_results:
-        st.success("✅ В этом проекте все проблемы отработаны!")
-        if st.button("⬅️ Назад к проектам"):
-            st.session_state.nav_screen = "projects_list"
-            st.rerun()
-        st.stop()
-    
-    critical = [r for r in proj_results if r["status"] == "critical"]
-    warning = [r for r in proj_results if r["status"] == "warning"]
-    
-    if critical:
-        st.markdown("---")
-        if st.button(f"🔴 Критично ({len(critical)})", use_container_width=True):
-            st.session_state.selected_category = "critical"
-            st.session_state.nav_screen = "campaigns_list"
-            st.rerun()
-    
-    if warning:
-        st.markdown("---")
-        if st.button(f"🟡 Требует внимания ({len(warning)})", use_container_width=True):
-            st.session_state.selected_category = "warning"
-            st.session_state.nav_screen = "campaigns_list"
-            st.rerun()
-    
-    if st.button("⬅️ Назад к проектам"):
-        st.session_state.nav_screen = "projects_list"
-        st.rerun()
-
-# =========================
-# ЭКРАН: КАТЕГОРИИ (ПО КРИТИЧНОСТИ)
-# =========================
-elif st.session_state.nav_screen == "categories_list":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    st.markdown("### ⚠ Выберите категорию проблем")
-    
-    results = st.session_state.scan_results
-    critical = [r for r in results if r["status"] == "critical"]
-    warning = [r for r in results if r["status"] == "warning"]
-    
-    if not critical and not warning:
-        st.success("✅ Все проблемы отработаны!")
-        if st.button("🔄 Новое сканирование"):
-            st.session_state.scan_results = None
-            st.session_state.nav_screen = "scan"
-            st.rerun()
-        st.stop()
-    
-    if critical:
-        st.markdown("---")
-        if st.button(f"🔴 Критично ({len(critical)})", use_container_width=True):
-            st.session_state.selected_category = "critical"
-            st.session_state.nav_screen = "projects_by_category"
-            st.rerun()
-    
-    if warning:
-        st.markdown("---")
-        if st.button(f" Требует внимания ({len(warning)})", use_container_width=True):
-            st.session_state.selected_category = "warning"
-            st.session_state.nav_screen = "projects_by_category"
-            st.rerun()
-    
-    if st.button("⬅️ Назад к выбору режима"):
-        st.session_state.nav_screen = "choose_mode"
-        st.rerun()
-
-# =========================
-# ЭКРАН: ПРОЕКТЫ В КАТЕГОРИИ
-# =========================
-elif st.session_state.nav_screen == "projects_by_category":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    category = st.session_state.selected_category
-    cat_name = "🔴 Критично" if category == "critical" else "🟡 Требует внимания"
-    st.markdown(f"### {cat_name}")
-    st.markdown("Выберите проект:")
-    
-    results = st.session_state.scan_results
-    filtered = [r for r in results if r["status"] == category]
-    projects = list(set(r["project"] for r in filtered))
-    
-    if not projects:
-        st.success("✅ В этой категории все проблемы отработаны!")
-        if st.button("⬅️ Назад к категориям"):
-            st.session_state.nav_screen = "categories_list"
-            st.rerun()
-        st.stop()
-    
-    for proj in projects:
-        count = len([r for r in filtered if r["project"] == proj])
-        st.markdown("---")
-        col1, col2 = st.columns([4, 1])
-        with col1:
-            st.markdown(f"#### 📁 {proj}")
-            st.caption(f"{count} кампаний с проблемами")
-        with col2:
-            if st.button("👉 Открыть", key=f"cat_proj_{proj}"):
-                st.session_state.selected_project = proj
-                st.session_state.nav_screen = "campaigns_list"
-                st.rerun()
-    
-    if st.button("⬅️ Назад к категориям"):
-        st.session_state.nav_screen = "categories_list"
-        st.rerun()
-
-# =========================
-# ЭКРАН 5: КАМПАНИИ
-# =========================
-elif st.session_state.nav_screen == "campaigns_list":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    proj = st.session_state.selected_project
-    cat = st.session_state.selected_category
-    
-    st.markdown(f"### 📁 {proj}")
-    cat_name = "🔴 Критично" if cat == "critical" else "🟡 Требует внимания"
-    st.markdown(f"**{cat_name}**")
-    st.markdown("Выберите кампанию:")
-    
-    results = st.session_state.scan_results
-    filtered = [r for r in results if r["project"] == proj and r["status"] == cat]
-    
-    if not filtered:
-        st.success("✅ В этой категории все проблемы отработаны!")
-        back_screen = "categories_in_project" if st.session_state.view_mode == "projects" else "projects_by_category"
-        if st.button(f"⬅️ Назад"):
-            st.session_state.nav_screen = back_screen
-            st.rerun()
-        st.stop()
-    
-    for res in filtered:
-        st.markdown("---")
-        col1, col2 = st.columns([4, 1])
-        with col1:
-            st.markdown(f"**{res['campaign']}**")
-            st.caption(f"[{res['source'].upper()}]")
-        with col2:
-            if st.button(" Открыть", key=f"camp_{res['label']}"):
-                st.session_state.selected_campaign = res
-                st.session_state.nav_screen = "problem_detail"
-                st.rerun()
-    
-    back_screen = "categories_in_project" if st.session_state.view_mode == "projects" else "projects_by_category"
-    if st.button("⬅️ Назад"):
-        st.session_state.nav_screen = back_screen
-        st.rerun()
-
-# =========================
-# ЭКРАН 6: ДЕТАЛИ ПРОБЛЕМЫ
-# =========================
-elif st.session_state.nav_screen == "problem_detail":
-    now = datetime.now()
-    st.markdown(f"# NAMECTUS v1.1 | {now.strftime('%d.%m.%Y %H:%M:%S')}")
-    st.markdown("---")
-    
-    res = st.session_state.selected_campaign
-    
-    st.markdown(f"### {res['campaign']}")
-    st.caption(f"[{res['source'].upper()}] • {res['project']}")
-    st.markdown("---")
-    
-    st.markdown("#### 🔴 Проблема")
-    st.error(res['problem'])
-    
-    st.markdown("#### 💡 Что проверить")
-    st.markdown("""
-    • Формы заявки на сайте
-    • Поисковые запросы
-    • Объявления и креативы
-    """)
-    
-    st.markdown("---")
-    st.markdown("#### Действия")
-    
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        if st.button("🔗 Перейти в кабинет", use_container_width=True):
-            url = get_campaign_url(res["source"], res["campaign_id"], res.get("login", ""))
-            st.markdown(f'<a href="{url}" target="_blank">Открыть в новой вкладке</a>', unsafe_allow_html=True)
-            st.session_state.history[res["label"]] = {"action": "Перешёл в кабинет", "date": datetime.now().strftime("%d.%m.%Y %H:%M")}
-            save_history(st.session_state.history)
-            st.session_state.nav_screen = "campaigns_list"
-            st.rerun()
-    
-    with col2:
-        if st.button("✅ Наблюдать", use_container_width=True):
-            st.session_state.history[res["label"]] = {"action": "Наблюдать", "date": datetime.now().strftime("%d.%m.%Y %H:%M")}
-            save_history(st.session_state.history)
-            st.session_state.nav_screen = "campaigns_list"
-            st.rerun()
-    
-    with col3:
-        if st.button("⏸ Игнорировать", use_container_width=True):
-            hide_until = datetime.now() + timedelta(hours=24)
-            st.session_state.history[res["label"]] = {"action": "Игнорировать", "date": datetime.now().strftime("%d.%m.%Y %H:%M"), "hide_until": hide_until.strftime("%d.%m.%Y %H:%M")}
-            save_history(st.session_state.history)
-            st.session_state.nav_screen = "campaigns_list"
-            st.rerun()
-    
-    if st.button("⬅️ Назад к списку кампаний"):
-        st.session_state.nav_screen = "campaigns_list"
-        st.rerun()
