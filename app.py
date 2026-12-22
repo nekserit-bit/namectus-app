@@ -547,19 +547,20 @@ def render_subscription_calculator(key_prefix="calc"):
         st.info(f"Докупка присоединится к текущему периоду до {st.session_state.sub_end.strftime('%d.%m.%Y')}. Пропорция: оставшиеся {remaining} из {total_days} дней, скидка исходного плана.")
     col_u, col_p, col_c = st.columns([2, 2, 1])
     with col_u:
-        raw_units = st.text_input("Количество единиц подписки", value=st.session_state.get(f"{key_prefix}_raw_units", "1"), key=f"{key_prefix}_raw_units", help="Целое положительное число")
+        raw_units = st.text_input("Количество единиц подписки", value="", placeholder="Введите количество", key=f"{key_prefix}_raw_units", help="Целое положительное число, от 1")
     with col_p:
         period_days = st.selectbox("Период подписки", options=list(PERIOD_OPTIONS.keys()), format_func=lambda d: PERIOD_OPTIONS[d]["label"], key=f"{key_prefix}_period")
     with col_c:
         opts = list(RATES_FALLBACK.keys())
         sel_cur = st.selectbox("Валюта", options=opts, index=opts.index(cur) if cur in opts else 0, key=f"{key_prefix}_cur")
     st.session_state.user_currency = sel_cur
-    units_valid, units_val = False, 0
     cleaned = (raw_units or "").strip()
-    if cleaned.isdigit() and int(cleaned) > 0:
-        units_val, units_valid = int(cleaned), True
-    else:
-        st.error("Введите целое положительное число единиц (от 1). Ноль, отрицательные, дробные и текст не принимаются.")
+    units_valid = cleaned.isdigit() and int(cleaned) > 0
+    units_val = int(cleaned) if units_valid else 0
+    if not cleaned:
+        st.caption("Введите количество единиц (целое число, от 1). Сумма посчитается сама.")
+    elif not units_valid:
+        st.error("Нужно целое положительное число (от 1). Ноль, отрицательные, дробные и текст не принимаются.")
     confirmed_key = f"{key_prefix}_confirmed_order"
     confirmed = st.session_state.get(confirmed_key)
     if confirmed and (not units_valid or confirmed["units_to_add"] != units_val or confirmed["period_days"] != period_days or confirmed["active_units_before"] != active_before):
@@ -567,12 +568,12 @@ def render_subscription_calculator(key_prefix="calc"):
         confirmed = None
     preview = calculate_subscription(units_val, period_days, active_before, remaining_days=remaining, total_days=total_days, inherit_rate=inherit) if units_valid else None
     if preview:
-        with st.container(border=True):
-            st.markdown("**Сумма платежа (предварительный расчёт)**")
-            st.markdown(f"<div style='font-size:14px;line-height:1.6'>Ступень: <b>{preview['tier_label']}</b> - {preview['tier_price_per_month']} €/ед./мес<br>Скидка за срок: <b>{preview['discount_percent']}%</b> (-{preview['discount_amount']} €)<br>Предварительно: <b>{format_money(preview['total'], sel_cur, rates)}</b><br>В выбранной валюте: <b>{local_amount(preview['total'], sel_cur, rates)}</b></div>", unsafe_allow_html=True)
-            st.caption(f"{preview['units_to_add']} ед. × {preview['tier_price_per_month']} € × ({preview['period_days']}/30) = {preview['subtotal']} € − {preview['discount_amount']} € = {preview['total']} €. Курс: {rnote} на {rdate}.")
-            if preview["period_days"] in (365, 730):
-                st.caption(f"{preview['period_days']} дней = {round(preview['period_days']/30, 2)} расчётных месяцев по 30 дней (утверждённое календарное правило A).")
+        big = local_amount(preview["total"], sel_cur, rates)
+        eur = f"{int(Decimal(preview['total']))} €"
+        sub_line = f"≈ {eur}" if sel_cur != "€" else "база счёта в евро"
+        st.markdown(f"<div style='background:#14532d;border:1px solid #22c55e;border-radius:12px;padding:14px 16px;text-align:center;margin:6px 0'><div style='font-size:13px;color:#bbf7d0'>Предварительно к оплате · {preview['period_label']}</div><div style='font-size:34px;font-weight:800;color:#ffffff;line-height:1.2'>{big}</div><div style='font-size:14px;color:#bbf7d0'>{sub_line} · ступень {preview['tier_label']} · скидка {preview['discount_percent']}%</div></div>", unsafe_allow_html=True)
+        with st.expander("Как посчитано (расчёт и курс)"):
+            st.markdown(f"<div style='font-size:13px;line-height:1.7'>Цена единицы: {preview['tier_price_per_month']} €/мес (ступень {preview['tier_label']})<br>Срок: {preview['period_label']} = {preview['period_days']} дней = {round(preview['period_days']/30,2)} расч. месяцев по 30 дней<br>До скидки: {preview['units_to_add']} × {preview['tier_price_per_month']} × ({preview['period_days']}/30) = {preview['subtotal']} €<br>Скидка за срок {preview['discount_percent']}%: −{preview['discount_amount']} €<br>Итого: {preview['total']} €<br>Курс: {rnote} на {rdate}</div>", unsafe_allow_html=True)
     confirm_clicked = st.button("Подтвердить заказ", type="primary", disabled=not units_valid, use_container_width=True, key=f"{key_prefix}_btn_confirm")
     if confirm_clicked and preview:
         st.session_state[confirmed_key] = {**preview, "display_currency": sel_cur, "idempotency_key": secrets.token_hex(12)}
@@ -581,8 +582,9 @@ def render_subscription_calculator(key_prefix="calc"):
     if confirmed:
         with st.container(border=True):
             st.markdown("### 🧾 Итого к оплате")
-            st.markdown(f"<div style='font-size:14px;line-height:1.6'>Единиц: {confirmed['units_to_add']} (всего станет: {confirmed['active_units_after']})<br>Срок: {confirmed['period_label']}<br>Ступень: {confirmed['tier_label']} - {confirmed['tier_price_per_month']} €/ед./мес<br>До скидки: {confirmed['subtotal']} €<br>Скидка ({confirmed['discount_percent']}%): -{confirmed['discount_amount']} €<br>Итого: <b>{format_money(confirmed['total'], sel_cur, rates)}</b><br>В выбранной валюте: <b>{local_amount(confirmed['total'], sel_cur, rates)}</b></div>", unsafe_allow_html=True)
-            st.caption("Заказ зафиксирован в сессии. Подписка активируется только после подтверждения оплаты.")
+            big = local_amount(confirmed["total"], sel_cur, rates)
+            st.markdown(f"<div style='background:#14532d;border:1px solid #22c55e;border-radius:12px;padding:12px;text-align:center'><div style='font-size:30px;font-weight:800;color:#fff'>{big}</div><div style='font-size:13px;color:#bbf7d0'>{confirmed['units_to_add']} ед. · {confirmed['period_label']} · скидка {confirmed['discount_percent']}%</div></div>", unsafe_allow_html=True)
+            st.caption(f"До скидки {confirmed['subtotal']} € − скидка {confirmed['discount_amount']} € = {confirmed['total']} €. Заказ зафиксирован; подписка активируется только после подтверждения оплаты.")
             if st.button("💳 Оплатить", type="primary", use_container_width=True, key=f"{key_prefix}_btn_pay"):
                 try:
                     inv = create_invoice_from_order(confirmed, confirmed["idempotency_key"])
