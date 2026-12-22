@@ -362,7 +362,7 @@ def get_yandex_auth_url():
     return f"{YANDEX_OAUTH_AUTH}?response_type=code&client_id={YANDEX_CLIENT_ID}&redirect_uri={YANDEX_REDIRECT_URI}&state={state}&force_confirm=true"
 
 def get_yandex_switch_url():
-    return "https://passport.yandex.ru/auth/add?retpath=" + quote(get_yandex_auth_url(), safe="")
+    return "https://passport.yandex.ru/passport?mode=logout&retpath=" + quote(get_yandex_auth_url(), safe="")
 
 def get_yandex_accounts():
     tokens = dict(st.session_state.get("yandex_tokens") or {})
@@ -382,9 +382,9 @@ def get_yandex_accounts():
             if "error" not in data:
                 res = data.get("result", {})
                 for c in (res.get("Clients") or res.get("clients") or []):
-                    name = c.get("ClientInfo", "") or c.get("Login", "")
                     if c.get("Archived") == "YES":
-                        name += " (архив)"
+                        continue
+                    name = c.get("ClientInfo", "") or c.get("Login", "")
                     got.append({"login": c.get("Login", ""), "name": name})
             else:
                 r2 = requests.post(YANDEX_API + "clients", headers=headers, json={"method": "get", "params": {"FieldNames": ["Login", "ClientInfo"]}})
