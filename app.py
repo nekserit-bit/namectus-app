@@ -43,6 +43,17 @@ TESTER_UNITS_LIMIT = int(get_secret("TESTER_UNITS_LIMIT", "5") or 5)
 sb = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
 st.set_page_config(page_title="Namectus", layout="wide")
+components.html(
+    "<script>try{var d=window.parent.document;"
+    "var L='" + st.session_state.get("user_language", "ru") + "';"
+    "d.documentElement.setAttribute('lang',L);"
+    "d.documentElement.setAttribute('translate','no');"
+    "d.documentElement.classList.add('notranslate');"
+    "if(d.body){d.body.setAttribute('translate','no');d.body.classList.add('notranslate');}"
+    "if(!d.querySelector('meta[name=google][content=notranslate]')){var m=d.createElement('meta');m.name='google';m.content='notranslate';d.head.appendChild(m);}"
+    "}catch(e){}</script>",
+    height=0,
+)
 
 BETA_LIMIT = 50
 BETA_DAYS = 30
