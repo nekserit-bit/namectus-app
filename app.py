@@ -2,10 +2,12 @@ import streamlit as st
 import pandas as pd
 import json
 import os
+import base64
 import secrets
 import hashlib
 import time
 import random
+import re
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -36,6 +38,8 @@ YANDEX_CLIENT_ID = get_secret("YANDEX_CLIENT_ID", "")
 YANDEX_CLIENT_SECRET = get_secret("YANDEX_CLIENT_SECRET", "")
 YANDEX_REDIRECT_URI = get_secret("YANDEX_REDIRECT_URI", "https://namectus.onrender.com/")
 ADMIN_EMAILS = [x.strip().lower() for x in get_secret("ADMIN_EMAILS", "").split(",") if x.strip()]
+TESTER_EMAILS = [x.strip().lower() for x in get_secret("TESTER_EMAILS", "").split(",") if x.strip()]
+TESTER_UNITS_LIMIT = int(get_secret("TESTER_UNITS_LIMIT", "5") or 5)
 sb = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
 st.set_page_config(page_title="Namectus", layout="wide")
@@ -53,10 +57,44 @@ PERIOD_OPTIONS = {
     365: {"label": "12 месяцев (365 дней)", "discount": Decimal("0.07")},
     730: {"label": "24 месяца (730 дней)", "discount": Decimal("0.10")},
 }
-RATES_DISPLAY = {"€": Decimal("1"), "$": Decimal("1.1"), "₽": Decimal("100"), "₸": Decimal("550")}
+RATES_FALLBACK = {"€": Decimal("1"), "$": Decimal("1.1"), "₽": Decimal("100"), "₸": Decimal("550")}
 YANDEX_OAUTH_TOKEN = "https://oauth.yandex.ru/token"
 YANDEX_OAUTH_AUTH = "https://oauth.yandex.ru/authorize"
 YANDEX_API = "https://api.direct.yandex.ru/json/v5/"
+
+def get_official_rates():
+    today = datetime.now().date().isoformat()
+    cache = st.session_state.get("official_rates")
+    if cache and cache.get("date") == today:
+        return cache["rates"], cache["date"], cache["note"]
+    rates = dict(RATES_FALLBACK)
+    note = "резервный курс"
+    ok = 0
+    try:
+        r = requests.get("https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml", timeout=8)
+        m = re.search(r"currency='USD' rate='([\d.]+)'", r.text)
+        if m:
+            rates["$"] = Decimal(m.group(1)); ok += 1
+    except Exception:
+        pass
+    try:
+        r = requests.get("https://nationalbank.kz/rss/get_rates.cfm?fdate=" + datetime.now().strftime("%d.%m.%Y"), timeout=8)
+        m = re.search(r"<title>EUR</title>\s*<description>([\d.]+)</description>", r.text)
+        if m:
+            rates["₸"] = Decimal(m.group(1)); ok += 1
+    except Exception:
+        pass
+    try:
+        r = requests.get("https://www.cbr.ru/scripts/XML_daily.asp", timeout=8)
+        m = re.search(r"<CharCode>EUR</CharCode>\s*<Nominal>(\d+)</Nominal>\s*<Value>([\d,]+)</Value>", r.text)
+        if m:
+            rates["₽"] = Decimal(m.group(2).replace(",", ".")) / Decimal(m.group(1)); ok += 1
+    except Exception:
+        pass
+    if ok:
+        note = "официальный курс (ECB / Нацбанк РК / ЦБ РФ)"
+    st.session_state.official_rates = {"date": today, "rates": rates, "note": note}
+    return rates, today, note
 
 def get_tier_info(active_units_after):
     if active_units_after <= 1:
@@ -71,7 +109,7 @@ def get_tier_info(active_units_after):
         return "26-50 единиц", Decimal("17.00")
     return "51 и более единиц", Decimal("15.00")
 
-def calculate_subscription(units_to_add, period_days, active_units_before=0):
+def calculate_subscription(units_to_add, period_days, active_units_before=0, remaining_days=None, total_days=None, inherit_rate=None):
     if not isinstance(units_to_add, int) or units_to_add <= 0:
         raise ValueError("Количество единиц должно быть целым положительным числом.")
     if period_days not in PERIOD_OPTIONS:
@@ -79,20 +117,30 @@ def calculate_subscription(units_to_add, period_days, active_units_before=0):
     active_units_before = max(0, int(active_units_before))
     active_units_after = active_units_before + units_to_add
     tier_label, tier_price = get_tier_info(active_units_after)
-    discount_rate = PERIOD_OPTIONS[period_days]["discount"]
-    months_factor = Decimal(period_days) / Decimal(30)
-    subtotal = (Decimal(units_to_add) * tier_price * months_factor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    discount_amount = (subtotal * discount_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    total = (subtotal - discount_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return {"active_units_before": active_units_before, "units_to_add": units_to_add, "active_units_after": active_units_after, "tier_label": tier_label, "tier_price_per_month": str(tier_price), "period_days": period_days, "period_label": PERIOD_OPTIONS[period_days]["label"], "discount_percent": int(discount_rate * 100), "discount_rate": str(discount_rate), "subtotal": str(subtotal), "discount_amount": str(discount_amount), "total": str(total), "currency": "€"}
+    rate = Decimal(inherit_rate) if inherit_rate is not None else PERIOD_OPTIONS[period_days]["discount"]
+    sub_raw = Decimal(units_to_add) * tier_price * (Decimal(period_days) / Decimal(30))
+    if remaining_days is not None and total_days:
+        sub_raw = sub_raw * Decimal(remaining_days) / Decimal(total_days)
+    subtotal = sub_raw.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    discount_amount = (subtotal * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    total = subtotal - discount_amount
+    return {"active_units_before": active_units_before, "units_to_add": units_to_add, "active_units_after": active_units_after, "tier_label": tier_label, "tier_price_per_month": str(tier_price), "period_days": period_days, "period_label": PERIOD_OPTIONS[period_days]["label"], "discount_percent": int(rate * 100), "discount_rate": str(rate), "subtotal": str(subtotal), "discount_amount": str(discount_amount), "total": str(total), "currency": "€", "proration_remaining": remaining_days, "proration_total": total_days, "inherit_rate": str(rate) if inherit_rate is not None else None}
 
-def format_money(amount_str, display_cur="€"):
+def format_money(amount_str, display_cur="€", rates=None):
+    rates = rates or RATES_FALLBACK
     amt = Decimal(amount_str)
-    base = f"{int(amt)} €" if amt == amt.to_integral_value() else f"{amt:.2f} €"
-    if display_cur == "€" or display_cur not in RATES_DISPLAY:
+    base = f"{int(amt)} €"
+    if display_cur == "€" or display_cur not in rates:
         return base
-    local = (amt * RATES_DISPLAY[display_cur]).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return f"{base} (~{int(local):,} {display_cur})".replace(",", " ")
+    local = (amt * rates[display_cur]).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return f"{base} ≈ {int(local):,} {display_cur}".replace(",", " ")
+
+def local_amount(amount_str, display_cur, rates=None):
+    rates = rates or RATES_FALLBACK
+    if display_cur == "€" or display_cur not in rates:
+        return f"{int(Decimal(amount_str))} €"
+    local = (Decimal(amount_str) * rates[display_cur]).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return f"{int(local):,} {display_cur}".replace(",", " ")
 
 def hash_password(password):
     salt = secrets.token_hex(8)
@@ -106,10 +154,16 @@ def verify_password(password, stored):
 
 def render_logo(width=55):
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    for path in (os.path.join(base_dir, "logo.png"), os.path.join(base_dir, "assets", "logo.png"), "logo.png"):
+    for name in ("logo.png", "logo_new.png", os.path.join("assets", "logo.png")):
+        path = os.path.join(base_dir, name)
         if os.path.exists(path):
-            st.image(path, width=width)
-            return
+            try:
+                with open(path, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                st.markdown(f"<div style='background:#fff;border-radius:8px;padding:4px;width:{width+8}px;'><img src='data:image/png;base64,{b64}' style='width:{width}px;display:block;'></div>", unsafe_allow_html=True)
+                return
+            except Exception:
+                pass
     st.markdown("<div style='background:#1b5e20;color:#fff;font-weight:700;border-radius:8px;width:48px;height:48px;display:flex;align-items:center;justify-content:center;font-size:20px;'>N</div>", unsafe_allow_html=True)
 
 def _safe_parse(s):
@@ -119,6 +173,12 @@ def _safe_parse(s):
         return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
     except Exception:
         return None
+
+def is_admin():
+    return (st.session_state.get("user_email") or "").lower() in ADMIN_EMAILS
+
+def is_tester():
+    return (st.session_state.get("user_email") or "").lower() in TESTER_EMAILS
 
 def db_log(email, action, details=""):
     if not sb:
@@ -138,10 +198,14 @@ def db_load_all(email):
             tariff = r.get("tariff")
             if tariff == "trial" and not r.get("trial_end"):
                 tariff = None
+            if is_tester():
+                tariff = "tester"
+            elif tariff == "tester":
+                tariff = None
             st.session_state.user_tariff = tariff
             st.session_state.sub_end = _safe_parse(r.get("sub_end"))
             st.session_state.trial_end = _safe_parse(r.get("trial_end"))
-            st.session_state.paid_units = int(r.get("extra_accounts") or 0)
+            st.session_state.paid_units = TESTER_UNITS_LIMIT if tariff == "tester" else int(r.get("extra_accounts") or 0)
             st.session_state.user_currency = r.get("currency") or "€"
         p = sb.table("projects").select("*").eq("email", email).execute()
         st.session_state.projects = [{"name": x["name"], "created": datetime.now()} for x in p.data]
@@ -182,15 +246,16 @@ def create_invoice_from_order(order_snapshot, idempotency_key):
     existing = next((inv for inv in st.session_state.invoices if inv.get("action_data", {}).get("idempotency_key") == idempotency_key), None)
     if existing:
         return existing
-    rechecked = calculate_subscription(int(order_snapshot["units_to_add"]), int(order_snapshot["period_days"]), int(order_snapshot["active_units_before"]))
+    rechecked = calculate_subscription(int(order_snapshot["units_to_add"]), int(order_snapshot["period_days"]), int(order_snapshot["active_units_before"]), remaining_days=order_snapshot.get("proration_remaining"), total_days=order_snapshot.get("proration_total"), inherit_rate=order_snapshot.get("inherit_rate"))
     if rechecked["total"] != order_snapshot["total"]:
         raise ValueError("Тарифные условия изменились. Пересчитайте и подтвердите заказ заново.")
     num = f"INV-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     cur = st.session_state.get("user_currency", "€")
-    amount_cur = (Decimal(rechecked["total"]) * RATES_DISPLAY.get(cur, Decimal("1"))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    rates, rdate, rnote = get_official_rates()
+    amount_cur = (Decimal(rechecked["total"]) * rates.get(cur, Decimal("1"))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     rf_note = ""
     if cur == "₽":
-        rf_note = "<p style='font-size:12px;color:#555'>Покупателям из России: для оплаты услуг казахстанскому юридическому лицу подходят российские банки, не включённые в блокирующие санкционные списки (SDN США и регламенты ЕС): ОТП Банк, Райффайзенбанк, ЮниКредит Банк, Кредит Европа Банк, Азиатско-Тихоокеанский Банк (АТБ), ББР Банк, БКС Банк, а также региональные и нишевые банки.</p>"
+        rf_note = "<p style='font-size:12px;color:#555'>Покупателям из России: для оплаты услуг казахстанскому юридическому лицу подходят российские банки, не включённые в блокирующие санкционные списки. Сверяйте по официальным источникам: <a href='https://sanctionssearch.ofac.treas.gov/'>OFAC SDN Search</a>, <a href='https://www.sanctionsmap.eu/'>EU Sanctions Map</a>, <a href='https://www.cbr.ru/banking_sector/credit/'>реестр кредитных организаций ЦБ РФ</a>.</p>"
     note = f"Подписка NAMECTUS: {rechecked['units_to_add']} ед. (ступень {rechecked['tier_label']}, {rechecked['tier_price_per_month']} €/ед./мес), срок {rechecked['period_label']}, скидка {rechecked['discount_percent']}%"
     html = f"""<html><head><meta charset="utf-8"><title>Счёт {num}</title>
 <style>body{{font-family:Arial;padding:40px;color:#222}}h1{{font-size:20px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #999;padding:8px;text-align:left}}</style>
@@ -201,7 +266,7 @@ def create_invoice_from_order(order_snapshot, idempotency_key):
 <table><tr><th>Позиция</th><th>Без скидки</th><th>Скидка</th><th>Итого</th></tr>
 <tr><td>{note}</td><td>{rechecked['subtotal']} €</td><td>{rechecked['discount_amount']} € ({rechecked['discount_percent']}%)</td><td>{rechecked['total']} €</td></tr></table>
 <p><b>Итого к оплате: {rechecked['total']} € (~{int(amount_cur)} {cur})</b></p>
-<p style="font-size:12px;color:#555">Оплата зачисляется в тенге (KZT) на счёт продавца по курсу банка на день зачисления.</p>
+<p style="font-size:12px;color:#555">Без НДС (упрощённый режим налогообложения). Справочный эквивалент по курсу на {rdate} ({rnote}). Оплата зачисляется в тенге (KZT) на счёт продавца по курсу банка на день зачисления.</p>
 <p><b>Продавец:</b> Товарищество с ограниченной ответственностью &quot;NexserIT&quot;</p>
 <p><b>БИН:</b> 261040009781</p>
 <p><b>Юр. адрес:</b> 010000, Республика Казахстан, г. Астана, район Сарайшык, ж.м. Юго-Восток (правая сторона), ул. Тайказан, д. 38</p>
@@ -458,22 +523,35 @@ def filter_hidden(results, history):
         out.append(res)
     return out
 
+def last_paid_meta():
+    paid = [i for i in st.session_state.invoices if i.get("status") == "paid" and i.get("action") == "subscription_purchase"]
+    if not paid:
+        return None
+    d = paid[-1].get("action_data", {})
+    return {"period_days": int(d.get("period_days", 30)), "rate": d.get("discount_rate", "0")}
+
 def render_subscription_calculator(key_prefix="calc"):
     active_before = int(st.session_state.get("paid_units", 0)) if active_paid_period() else 0
     cur = st.session_state.get("user_currency", "€")
+    rates, rdate, rnote = get_official_rates()
     st.markdown("#### 🧮 Калькулятор подписки")
     st.caption("Единица подписки - один рекламный кабинет одного проекта в одной рекламной системе.")
-    mid_term = active_paid_period() and active_before > 0
+    meta = last_paid_meta() if active_paid_period() else None
+    mid_term = bool(meta) and active_before > 0
+    remaining = total_days = None
+    inherit = None
     if mid_term:
-        st.info(f"Сейчас активно единиц: {active_before}. Новая партия присоединится к текущему периоду.")
-        st.warning("Докупка в середине срока рассчитывается пропорционально оставшемуся сроку. Правило пропорции ещё не утверждено владельцем продукта, поэтому подтверждение заказа для докупки временно отключено (спецификация, п.11).")
+        remaining = max(0, (st.session_state.sub_end - datetime.now()).days)
+        total_days = meta["period_days"]
+        inherit = meta["rate"]
+        st.info(f"Докупка присоединится к текущему периоду до {st.session_state.sub_end.strftime('%d.%m.%Y')}. Пропорция: оставшиеся {remaining} из {total_days} дней, скидка исходного плана.")
     col_u, col_p, col_c = st.columns([2, 2, 1])
     with col_u:
         raw_units = st.text_input("Количество единиц подписки", value=st.session_state.get(f"{key_prefix}_raw_units", "1"), key=f"{key_prefix}_raw_units", help="Целое положительное число")
     with col_p:
         period_days = st.selectbox("Период подписки", options=list(PERIOD_OPTIONS.keys()), format_func=lambda d: PERIOD_OPTIONS[d]["label"], key=f"{key_prefix}_period")
     with col_c:
-        opts = list(RATES_DISPLAY.keys())
+        opts = list(RATES_FALLBACK.keys())
         sel_cur = st.selectbox("Валюта", options=opts, index=opts.index(cur) if cur in opts else 0, key=f"{key_prefix}_cur")
     st.session_state.user_currency = sel_cur
     units_valid, units_val = False, 0
@@ -487,19 +565,15 @@ def render_subscription_calculator(key_prefix="calc"):
     if confirmed and (not units_valid or confirmed["units_to_add"] != units_val or confirmed["period_days"] != period_days or confirmed["active_units_before"] != active_before):
         st.session_state[confirmed_key] = None
         confirmed = None
-    preview = calculate_subscription(units_val, period_days, active_before) if units_valid else None
+    preview = calculate_subscription(units_val, period_days, active_before, remaining_days=remaining, total_days=total_days, inherit_rate=inherit) if units_valid else None
     if preview:
         with st.container(border=True):
             st.markdown("**Сумма платежа (предварительный расчёт)**")
-            m1, m2, m3 = st.columns(3)
-            with m1:
-                st.metric("Тарифная ступень", f"{preview['tier_price_per_month']} €/ед./мес", preview["tier_label"])
-            with m2:
-                st.metric("Скидка за срок", f"{preview['discount_percent']}%", f"-{preview['discount_amount']} €")
-            with m3:
-                st.metric("Предварительно", format_money(preview["total"], sel_cur))
-            st.caption(f"{preview['units_to_add']} ед. × {preview['tier_price_per_month']} € × ({preview['period_days']}/30) = {preview['subtotal']} € − {preview['discount_amount']} € = {preview['total']} €")
-    confirm_clicked = st.button("Подтвердить заказ", type="primary", disabled=(not units_valid or mid_term), use_container_width=True, key=f"{key_prefix}_btn_confirm")
+            st.markdown(f"<div style='font-size:14px;line-height:1.6'>Ступень: <b>{preview['tier_label']}</b> - {preview['tier_price_per_month']} €/ед./мес<br>Скидка за срок: <b>{preview['discount_percent']}%</b> (-{preview['discount_amount']} €)<br>Предварительно: <b>{format_money(preview['total'], sel_cur, rates)}</b><br>В выбранной валюте: <b>{local_amount(preview['total'], sel_cur, rates)}</b></div>", unsafe_allow_html=True)
+            st.caption(f"{preview['units_to_add']} ед. × {preview['tier_price_per_month']} € × ({preview['period_days']}/30) = {preview['subtotal']} € − {preview['discount_amount']} € = {preview['total']} €. Курс: {rnote} на {rdate}.")
+            if preview["period_days"] in (365, 730):
+                st.caption(f"{preview['period_days']} дней = {round(preview['period_days']/30, 2)} расчётных месяцев по 30 дней (утверждённое календарное правило A).")
+    confirm_clicked = st.button("Подтвердить заказ", type="primary", disabled=not units_valid, use_container_width=True, key=f"{key_prefix}_btn_confirm")
     if confirm_clicked and preview:
         st.session_state[confirmed_key] = {**preview, "display_currency": sel_cur, "idempotency_key": secrets.token_hex(12)}
         st.rerun()
@@ -507,7 +581,7 @@ def render_subscription_calculator(key_prefix="calc"):
     if confirmed:
         with st.container(border=True):
             st.markdown("### 🧾 Итого к оплате")
-            st.markdown(f"- Единиц: {confirmed['units_to_add']} (всего станет: {confirmed['active_units_after']})\n- Срок: {confirmed['period_label']}\n- Ступень: {confirmed['tier_label']} - {confirmed['tier_price_per_month']} €/ед./мес\n- До скидки: {confirmed['subtotal']} €\n- Скидка ({confirmed['discount_percent']}%): -{confirmed['discount_amount']} €\n- Итого: {format_money(confirmed['total'], sel_cur)}")
+            st.markdown(f"<div style='font-size:14px;line-height:1.6'>Единиц: {confirmed['units_to_add']} (всего станет: {confirmed['active_units_after']})<br>Срок: {confirmed['period_label']}<br>Ступень: {confirmed['tier_label']} - {confirmed['tier_price_per_month']} €/ед./мес<br>До скидки: {confirmed['subtotal']} €<br>Скидка ({confirmed['discount_percent']}%): -{confirmed['discount_amount']} €<br>Итого: <b>{format_money(confirmed['total'], sel_cur, rates)}</b><br>В выбранной валюте: <b>{local_amount(confirmed['total'], sel_cur, rates)}</b></div>", unsafe_allow_html=True)
             st.caption("Заказ зафиксирован в сессии. Подписка активируется только после подтверждения оплаты.")
             if st.button("💳 Оплатить", type="primary", use_container_width=True, key=f"{key_prefix}_btn_pay"):
                 try:
@@ -557,14 +631,16 @@ if "history" not in st.session_state:
     st.session_state.history = load_history()
 
 def get_total_units_limit():
-    if st.session_state.user_tariff == "trial":
-        return BETA_UNITS_LIMIT
+    if st.session_state.user_tariff in ("trial", "tester"):
+        return TESTER_UNITS_LIMIT if st.session_state.user_tariff == "tester" else BETA_UNITS_LIMIT
     if st.session_state.user_tariff == "paid":
         return int(st.session_state.get("paid_units", 0))
     return 0
 
 def get_days_left():
     tariff = st.session_state.get("user_tariff")
+    if tariff == "tester":
+        return 9999
     end = st.session_state.get("trial_end") if tariff == "trial" else st.session_state.get("sub_end")
     if not end:
         return 0
@@ -576,6 +652,8 @@ def get_days_left():
         return 0
 
 def check_access():
+    if st.session_state.get("user_tariff") == "tester":
+        return True, "Тестировщик: доступ без срока"
     if not st.session_state.get("user_tariff"):
         return False, "Подписка не выбрана"
     days = get_days_left()
@@ -594,9 +672,6 @@ def count_beta_users():
         return r.count or 0
     except Exception:
         return 0
-
-def is_admin():
-    return (st.session_state.get("user_email") or "").lower() in ADMIN_EMAILS
 
 query_params = st.query_params
 if "code" in query_params and "yandex_token" not in st.session_state:
@@ -777,8 +852,9 @@ with st.sidebar:
     render_logo(55)
     with st.expander("💳 Подписка и калькулятор единиц"):
         k = st.session_state.user_tariff
-        st.caption("Текущий статус: " + ("Бета-период" if k == "trial" else f"Активно единиц: {st.session_state.paid_units}"))
-        if st.button("🧮 Открыть калькулятор подписки", use_container_width=True, key="sb_open_calc"):
+        label = {"trial": "Бета-период", "tester": "Тестировщик (без срока)", "paid": f"Активно единиц: {st.session_state.paid_units}"}.get(k, "Нет подписки")
+        st.caption("Текущий статус: " + label)
+        if k != "tester" and st.button("🧮 Открыть калькулятор подписки", use_container_width=True, key="sb_open_calc"):
             st.session_state.show_calc_dialog = True
     with st.expander(f"📂 Проекты - {len(st.session_state.projects)}"):
         if st.session_state.projects:
@@ -864,10 +940,15 @@ with i1:
 with i2:
     if st.session_state.user_tariff == "trial":
         st.markdown(f"🧪 Бета-доступ • Единиц: {current_units} из {total_units_limit}")
+    elif st.session_state.user_tariff == "tester":
+        st.markdown(f"🧑‍🔬 Тестировщик • Единиц: {current_units} из {total_units_limit}")
     else:
         st.markdown(f"💎 Подписка • Единиц: {current_units} из {total_units_limit}")
 with i3:
-    st.markdown(f"⏳ Осталось: {days} дн.")
+    if st.session_state.user_tariff == "tester":
+        st.markdown("⏳ Без срока")
+    else:
+        st.markdown(f"⏳ Осталось: {days} дн.")
 if st.session_state.user_tariff == "trial" and 0 < days <= 3:
     st.warning(f"⏳ Пробный период закончится через {days} дн. Откройте калькулятор в боковой панели, чтобы оформить доступ.")
 st.divider()
